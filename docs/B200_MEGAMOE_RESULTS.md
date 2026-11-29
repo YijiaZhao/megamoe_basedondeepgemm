@@ -20,19 +20,17 @@ active rank; M2 / M4 = ranks 0,4 / 0,1,4,5; M16 = 2 tokens per rank). Forced-bal
 weight 1/8), the same rule as the H20 table.
 
 Kernel span on GPU 0, µs, median of the last 3 of 30 streamed replays, and (for the optimised kernels) the median of three
-such runs (nsc-svg-slurm-1 jobs 2033326 / 2063323, SM clock locked at 1965 MHz):
+such runs (nsc-svg-slurm-1 job 3037026, 2026-11-29, SM clock locked at 1965 MHz):
 
 | Global M | W-MXFP4 x A-FP8 (optimised upstream kernel) | W4A4 MXFP4 (new kernel) | W4A4 NVFP4 (new kernel) | W-MXFP4 x A-FP8, upstream baseline (DeepGEMM main `78b6900`) | H20 MXFP4 Mega-only (1830 MHz, [H20 doc](H20_MEGAMOE_RESULTS.md)) |
 |---|---:|---:|---:|---:|---:|
-| 2  | 35.7 | 35.0 | 34.4 | 47.2 | 38.8 |
-| 4  | 38.9 | 38.3 | 39.5 | 50.5 | 47.4 |
-| 8  | 46.1 | 43.7 | 44.6 | 53.2 | 56.7 |
-| 16 | 54.0 | 47.6 | 50.8 | 61.2 | 76.2 |
+| 2  | 31.9 | 33.4 | 32.4 | 47.2 | 38.8 |
+| 4  | 36.1 | 37.4 | 38.3 | 50.5 | 47.4 |
+| 8  | 40.4 | 43.4 | 43.6 | 53.2 | 56.7 |
+| 16 | 47.2 | 50.1 | 50.3 | 61.2 | 76.2 |
 
-(2026-09-26 code state: optimisations 1–11 below. The three runs per cell spread by ±1–2 µs on GPU 0; one FP8 M16 run in which a
-rank entered 30 µs late was excluded. The 2026-09-24 state (optimisations 1–7, single run) measured 37.5 / 42.6 / 49.3 / 55.2,
-35.6 / 41.3 / 45.8 / 52.5, 33.9 / 41.5 / 47.4 / 52.7. Single-GPU kernel time with all 48 experts local and the M8 work per GPU,
-i.e. without any NVLink wait: MXFP4 29–30 µs, FP8 activations 31–32 µs.)
+(Current code: optimisations 1–17 below. The three runs per cell spread by ±1–2 µs on GPU 0, except one MXFP4 M16 run in which
+seven ranks read ~75 µs (the median of the three is unaffected).)
 
 Correctness: every cell has a relative RMSE of 0.23–0.25 % on every rank against a pure-torch reference (dequantised inputs,
 fp32 matmul, bf16-rounded gate/up with clamp 10, SwiGLU, the kernel's own per-group requantisation rule for the intermediate).
@@ -56,6 +54,49 @@ Per-rank event timing (`STREAM`) is also printed; it includes launch gaps and is
 host-barrier kineto method is 10–40 µs noisier for this collective kernel and was dropped.
 
 GPU 0 starts first, so its span contains the wait for the slowest rank (~5–8 µs at M2); the H20 number has the same property.
+
+## Comparison with GC MoE (W-MXFP4 x A-FP8, larger batches)
+
+GC MoE ([Bruce-Lee-LY/gc-moe](https://github.com/Bruce-Lee-LY/gc-moe) `fp8_fp4_gc_moe`, commit
+[`af5a7a750800954f52b9ff28cc55d945ead48da6`](https://github.com/Bruce-Lee-LY/gc-moe/commit/af5a7a750800954f52b9ff28cc55d945ead48da6))
+against the W-MXFP4 x A-FP8 kernel here (current code, all defaults), same node and job (nsc-svg-slurm-1 job 3037021), EP8,
+SM clock 1965 MHz. Both kernels get the same quantised weights and inputs; their outputs are bitwise equal at every point.
+
+Method: one call captured in a CUDA graph; per replay input copy -> 256 MiB memset (cold L2) -> NCCL all-reduce on the stream
+(aligns the ranks) -> event -> graph replay -> event; 10 warm-up + 30 timed replays, median, GPU 0, µs. Tokens are per rank
+(global M = 8x). Routing: `bala` = every rank sends the same number of rows to every expert, `rand` = random top-k. Communication:
+this kernel pushes rows over NVLink with remote tickets and DONE counters (see optimisation 1); GC MoE uses its own scheme.
+Differences within ±2 µs are noise (GC MoE alone moves by about ±3 µs between runs).
+
+DeepSeek-V4.1 shape (E384, H5120, I2304, top-6):
+
+| Tokens / rank | bala, here | bala, GC MoE | diff | rand, here | rand, GC MoE | diff |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 60.4 | 64.0 | -5.7% | 69.4 | 72.5 | -4.3% |
+| 2 | 82.1 | 80.4 | +2.1% | 90.1 | 88.7 | +1.5% |
+| 4 | 106.6 | 111.2 | -4.1% | 106.5 | 109.3 | -2.6% |
+| 8 | 139.4 | 140.3 | -0.6% | 141.3 | 142.1 | -0.6% |
+| 16 | 139.5 | 141.0 | -1.0% | 163.7 | 164.4 | -0.4% |
+| 32 | 141.5 | 142.0 | -0.3% | 172.1 | 171.0 | +0.6% |
+| 64 | 145.1 | 142.0 | +2.2% | 182.3 | 174.8 | +4.3% |
+| 128 | 154.7 | 146.1 | +5.9% | 184.4 | 177.2 | +4.1% |
+
+README shape (E384, H3072, I1280, top-8):
+
+| Tokens / rank | bala, here | bala, GC MoE | diff | rand, here | rand, GC MoE | diff |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 47.2 | 54.0 | -12.6% | 53.2 | 56.2 | -5.2% |
+| 2 | 55.3 | 64.2 | -13.9% | 61.5 | 62.2 | -1.2% |
+| 4 | 73.7 | 76.5 | -3.6% | 65.6 | 68.4 | -4.1% |
+| 8 | 88.1 | 89.0 | -1.0% | 77.8 | 78.8 | -1.2% |
+| 16 | 88.1 | 90.9 | -3.0% | 86.0 | 88.8 | -3.1% |
+| 32 | 90.2 | 90.8 | -0.7% | 90.2 | 90.8 | -0.7% |
+| 64 | 95.9 | 91.1 | +5.2% | 94.1 | 91.6 | +2.8% |
+| 128 | 104.4 | 105.4 | -0.9% | 104.5 | 109.3 | -4.4% |
+
+Where the remaining gap at 64–128 tokens per rank sits (DeepSeek-V4.1, 128 tokens, phase stamps): the compute phase (first MMA ->
+last L2 task) takes ~142 µs here against ~134 µs for GC MoE, and the start of compute waits for the last rank's DONE (the ranks
+leave the aligning all-reduce up to ~6 µs apart, and the last one needs ~17 µs to ticket, push and signal its rows).
 
 ## End-to-end: frontend + MegaMoE (forced-balanced), 2026-09-28
 
@@ -103,6 +144,12 @@ memcpy nodes 3 µs, so the E2E overhead over the kernel is ~8 µs at this scale.
 | 9 | Tail: TMEM freed after the combine (the free waited on the 2-CTA peer on the critical path); the rank's L2 task total computed once per CTA instead of a warp reduction per task | — | ~1 |
 | 10 | DONE broadcast through shared memory: one dispatch warp per CTA acquires DONE (sys scope) and copies the 48 local counts into shared memory; the loader / MMA / epilogue warps spin on the shared flag and read the counts there instead of each polling the global DONE word and re-reading the counts (3 x 148 sys-scope pollers -> 148). Acquire loads in the DONE / DONE2 spins (one round trip less than relaxed spin + acquire) | — | DONE signalled -> acquired 2.5 -> 0.4 µs |
 | 11 | DONE2 mailbox: the epilogue warp that finishes the rank's last L2 task only writes a shared-memory flag; dispatch warp 0 (idle after the dispatch) issues the kNumRanks `red.release.sys`. The sys-scope release fence stalled the epilogue warp for ~2–3 µs after the signal, and that CTA's exit was the kernel end | — | ~1–2 |
+| 12 | L2 cache hints (GC MoE policy, W-MXFP4 x A-FP8 kernel): token and SF tiles `EVICT_LAST` (re-read by every N block of the expert), weights `EVICT_FIRST` when the expert has a single M block | — | 4–10 µs at every batch size of the GC MoE comparison |
+| 13 | Full push pool: on SM100 the symmetric buffer is sized so the per-expert push stride holds `ranks x capacity` rows, so push dispatch stays on up to the requested capacity (it turned off above 64 tokens per rank at capacity 128) | — | 4–10 µs at 64 / 128 tokens per rank |
+| 14 | K128 weight layout (`relayout_weights_k128_for_mega_moe`, required by `fp8_fp4_mega_moe`): weight bytes `[E, K / 128, N, 64]`, so every 128-element TMA atom is one contiguous block | — | 2–4 µs |
+| 15 | Send buffers aliased into the C/D + A + SFA shared memory (idle until DONE): one more pipeline stage for the FP8-activation kernel | — | 0–4 µs |
+| 16 | Fast push: one token load per run of rows of the same token, SF words and top-k weight loaded while the token load is in flight, a row store waited on only before the buffer is reloaded | — | 2–3 µs at 128 tokens per rank |
+| 17 | L2 waits per K block for the L1 output blocks that feed it (GC MoE's L2 dependency) instead of for the whole row | — | 0–2 µs |
 
 Phase breakdown (`--phase-stamps`, globaltimer, GPU 0, M2 MXFP4, µs from kernel entry, 2026-09-24 state): pushes issued 4.4 |
 DONE signalled ~6-8 | DONE acquired ~9 | first math task ~9.5 | last L1 end ~16.5 | last L2 end ~20.5 | all ranks' L2 done ~26 (wait
@@ -130,7 +177,8 @@ and the 2x `mxf4` MMA rate is not on the critical path; NVFP4 additionally moves
 | `ptx_tcgen05.cuh` (adds 2-CTA `mxf4` / `mxf4nvf4` wrappers), `ptx_ld_st.cuh` (CUDA 13.1 includes) | `deep_gemm/include/deep_gemm/ptx/tcgen05.cuh`, `ld_st.cuh` |
 | `scheduler_mega_moe.cuh` (push mode, static slots), `layout_mega_moe.cuh` (DONE2 words) | `deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh`, `layout/mega_moe.cuh` |
 | `heuristics_mega_moe.hpp`, `sm100_fp4_fp4_mega_moe.hpp` (new), `sm100_fp8_fp4_mega_moe.hpp` | `csrc/jit_kernels/heuristics/`, `csrc/jit_kernels/impls/` |
-| `apis_mega.hpp` (`fp4_fp4_mega_moe`, FP4 activation buffer layout), `mega___init__.py` | `csrc/apis/mega.hpp`, `deep_gemm/mega/__init__.py` |
+| `common_tma_copy.cuh` (L2 cache hint argument) | `deep_gemm/include/deep_gemm/common/tma_copy.cuh` |
+| `apis_mega.hpp` (`fp4_fp4_mega_moe`, FP4 activation buffer layout), `mega___init__.py` (full push pool on SM100, `relayout_weights_k128_for_mega_moe`) | `csrc/apis/mega.hpp`, `deep_gemm/mega/__init__.py` |
 | `test_mega_moe.py` (`--act-format fp8|mxfp4|nvfp4`, `--balanced`, `--active-ranks`, `--torch-ref`, `--bench-stream`, `--phase-stamps`, `--push`) | `tests/` |
 
 Container: `nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc13` (CUDA 13.1, torch 2.11). Build: `bash develop.sh` (after
@@ -175,8 +223,16 @@ shorter dispatch chain, not more MMA throughput.
   (hole rows skipped in the L2 epilogue). Correct, but neutral: the ticket round trip was already hidden behind the first-row
   prefetch, and the release-scoped `red.or` adds a fence ("pushes issued" 4.5 -> 5.6 µs). The dispatch chain is bound by the
   remote row write + completion wait + DONE, not by the ticket.
-- **Per-K-block L2 dependency wait** (L2 K block k waits only for the L1 output blocks that feed it): neutral here, the L1
-  tasks of an expert finish within ~1 µs of each other; it only moved the wait inside the L2 task.
+- **Toward GC MoE's schedule (W-MXFP4 x A-FP8, 64–128 tokens per rank)**, all correct and all slower or neutral, removed:
+  dynamic task claiming with L1 / L2 interleaving through a per-cluster mailbox (6–16 µs slower; the time between tasks per SM
+  pair grew from 16 to 40 µs and sits in the next-task code itself, deeper mailboxes made it worse); computing per block as soon
+  as its rows land (a system fence per row slowed the push by ~11 µs); a smaller last expert wave (0–2 µs slower); BLOCK_K 128
+  with twice the stages (4–8 µs slower); prefetching the first task's weights into L2 during the dispatch, also with the first M
+  block of every expert ordered first so the guess is exact (neutral); an MMA warp that reads per-stage tags instead of running
+  scheduler code (neutral); relaxed-atomic or per-SM DONE counting (this rank signals 2.4 µs earlier, end to end unchanged: the
+  start of compute waits for the last rank); pushing each token once per destination rank before its ticket and gathering
+  the rows with TMA `tile::gather4` in the activation loader (the push got faster, but eight 4-row gathers per stage made the
+  activation loader the bottleneck: L1 task 7.3 -> 8.7 µs, 2–14 µs slower).
 - **Concurrent SF / metadata stores with the row's bulk store**: within noise.
 - **L2 slots offset by half a grid** (static slots; L2 tasks start at SM 74 so that at tiny M they sit on SMs without L1 work
   and their weights stream during L1): L2 task time drops (MXFP4 M2 4.4 -> 3.1 µs) but the L2 phase does not move (it is bound

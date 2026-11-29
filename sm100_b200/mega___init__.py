@@ -67,6 +67,13 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
                                  use_fp8_dispatch: bool = True,
                                  activation: str = 'swiglu',
                                  act_format: str = 'fp8') -> SymmBuffer:
+    # SM100 full push pool: the parity-rotated push pool gives each local expert `pool / (2 * experts_per_rank)` rows,
+    # sized from `ranks * capacity * topk`, so push (and its barrier-free path) would turn off once `ranks * tokens` exceeds
+    # that stride (T = 64 / rank at capacity 128). Inflate the allocation so the stride holds `ranks * capacity` rows: push
+    # stays on for every token count up to the requested capacity.
+    if torch.cuda.get_device_capability()[0] == 10:
+        num_experts_per_rank = num_experts // group.size()
+        num_max_tokens_per_rank = -(-num_max_tokens_per_rank * 2 * num_experts_per_rank // min(num_topk, num_experts_per_rank))
     # Token count must be aligned to block sizes
     num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
@@ -109,6 +116,20 @@ def transform_weights_for_mega_moe(
     # L2: only transpose SF for UTCCP
     l2_weights = (l2_weights[0], _transpose_sf_for_utccp(l2_weights[1]))
     return l1_weights, l2_weights
+
+
+def relayout_weights_k128_for_mega_moe(
+    l1_weights: Tuple[torch.Tensor, torch.Tensor],
+    l2_weights: Tuple[torch.Tensor, torch.Tensor]
+) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+    """Reorder transformed FP4 weight bytes `[E, N, K / 2]` into the K128 layout `[E, K / 128, N, 64]` (same tensor shape,
+    gc-moe layout), as `fp8_fp4_mega_moe` on SM100 expects (apply after `transform_weights_for_mega_moe`); scale factors
+    are unchanged."""
+    def k128(w: torch.Tensor) -> torch.Tensor:
+        e, n, kb = w.shape
+        assert kb % 64 == 0
+        return w.view(e, n, kb // 64, 64).permute(0, 2, 1, 3).contiguous().view(e, n, kb)
+    return (k128(l1_weights[0]), l1_weights[1]), (k128(l2_weights[0]), l2_weights[1])
 
 
 def choose_nvfp4_block_n_for_mega_moe_sm90(

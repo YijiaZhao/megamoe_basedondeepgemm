@@ -30,6 +30,7 @@ public:
         int num_combine_splits;
         bool static_slots;
         bool deterministic_slots;
+        bool alias_send;
         MegaMoEConfig config;
 
         // Runtime arguments
@@ -76,7 +77,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {}, {},
-        {}, {}, {}
+        {}, {}, {}, {}
     >);
 }};
 )", args.num_max_tokens_per_rank,
@@ -98,7 +99,8 @@ static void __instantiate_kernel() {{
     args.phase_stamps != nullptr ? "true" : "false",
     args.num_combine_splits,
     args.static_slots ? "true" : "false",
-    args.deterministic_slots ? "true" : "false");
+    args.deterministic_slots ? "true" : "false",
+    args.alias_send ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -142,7 +144,7 @@ static void sm100_fp8_fp4_mega_moe(
     const auto num_padded_sf_pool_tokens = static_cast<int>(l1_acts_sf.size(0));
 
     // Heuristics
-    const auto config = get_mega_moe_config(
+    auto config = get_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden, num_padded_sf_pool_tokens);
 
@@ -157,11 +159,11 @@ static void sm100_fp8_fp4_mega_moe(
                                                         config.num_padded_sf_pool_tokens, hidden,
                                                         config.sf_block_m, kGranK,
                                                         1, 0);
-    const auto tensor_map_l1_weights = make_tma_2d_desc(l1_weights,
-                                                        hidden, num_experts_per_rank * intermediate_hidden * 2,
-                                                        config.block_k, config.load_block_n,
-                                                        static_cast<int>(l1_weights.stride(-2)),
-                                                        config.swizzle_weights_mode);
+    // K128 weights (`relayout_weights_k128_for_mega_moe`): weight bytes stored as [E, K / 128, N, 64] (gc-moe layout), so
+    // one swizzle-atom TMA box (LOAD_BLOCK_N rows x 64 B) is one contiguous block; the tensor shape is unchanged
+    DG_HOST_ASSERT(config.swizzle_weights_mode == 128);
+    const auto tensor_map_l1_weights = make_tma_2d_desc(l1_weights, 128, num_experts_per_rank * (hidden / 128) * intermediate_hidden * 2,
+                                                        128, config.load_block_n, 64, config.swizzle_weights_mode);
     const auto tensor_map_l1_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_weights_sf,
                                                            intermediate_hidden * 2, hidden,
                                                            config.sf_block_n, kGranK,  // the kernel loads whole UTCCP-aligned SF groups
@@ -183,11 +185,8 @@ static void sm100_fp8_fp4_mega_moe(
                                                         config.num_padded_sf_pool_tokens, intermediate_hidden,
                                                         config.sf_block_m, kGranK,
                                                         1, 0);
-    const auto tensor_map_l2_weights = make_tma_2d_desc(l2_weights,
-                                                        intermediate_hidden, num_experts_per_rank * hidden,
-                                                        config.block_k, config.load_block_n,
-                                                        static_cast<int>(l2_weights.stride(-2)),
-                                                        config.swizzle_weights_mode);
+    const auto tensor_map_l2_weights = make_tma_2d_desc(l2_weights, 128, num_experts_per_rank * (intermediate_hidden / 128) * hidden,
+                                                        128, config.load_block_n, 64, config.swizzle_weights_mode);
     const auto tensor_map_l2_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l2_weights_sf,
                                                            hidden, intermediate_hidden,
                                                            config.sf_block_n, kGranK,
@@ -213,6 +212,25 @@ static void sm100_fp8_fp4_mega_moe(
     const bool deterministic_slots = static_slots and get_env<int>("DG_SM100_DETERMINISTIC_SLOTS", 0) != 0 and
                                      config.block_m % num_ranks == 0 and config.block_m <= 16 and
                                      num_tokens <= config.block_m / num_ranks;
+    // Alias send buffers (push dispatch only): the per-warp dispatch row buffers move into the C/D + A + SFA region (idle until
+    // DONE) and the freed bytes buy one more pipeline stage
+    bool alias_send = false;
+    if (push_dispatch) {
+        const auto [alias_num_stages, alias_smem_size] = get_pipeline_config_for_mega_moe(
+            SM100ArchSpec::smem_capacity, num_experts, hidden,
+            config.block_m, config.block_n, config.block_k, config.store_block_m,
+            config.sf_block_m, config.sf_block_n,
+            config.num_dispatch_threads / 32, config.num_epilogue_threads / 32,
+            false, 32, true);
+        if (alias_num_stages > 0) {
+            alias_send = true;
+            config.num_stages = alias_num_stages;
+            config.smem_size = alias_smem_size;
+        }
+    }
+    if (get_env<int>("DG_JIT_DEBUG") or get_env<int>("DG_PRINT_CONFIGS"))
+        printf("SM100 FP8xFP4 MegaMoE: push=%d alias_send=%d num_stages=%d smem_size=%d\n",
+               push_dispatch, alias_send, config.num_stages, config.smem_size);
     unsigned long long* phase_stamps = nullptr;
     if (const auto stamps_env = get_env<std::string>("DG_SM100_PHASE_STAMPS_PTR"); not stamps_env.empty())
         phase_stamps = reinterpret_cast<unsigned long long*>(std::stoull(stamps_env));
@@ -250,6 +268,7 @@ static void sm100_fp8_fp4_mega_moe(
         .num_combine_splits = num_combine_splits,
         .static_slots = static_slots,
         .deterministic_slots = deterministic_slots,
+        .alias_send = alias_send,
         .config = config,
         .y = y.data_ptr(),
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats_ptr,
@@ -272,7 +291,7 @@ static void sm100_fp8_fp4_mega_moe(
     const auto code = SM100FP8FP4MegaMoERuntime::generate(args);
     const auto runtime = compiler->build(std::string("sm100_fp8_fp4_mega_moe") + (push_dispatch ? "_push" : "") +
                                          (no_clean_barrier ? "_rot" : "") + (phase_stamps != nullptr ? "_stamps" : "") +
-                                         (num_combine_splits > 0 ? "_cs" + std::to_string(num_combine_splits) : "") + (static_slots ? "_ss" : "") + (deterministic_slots ? "_ds" : ""), code);
+                                         (num_combine_splits > 0 ? "_cs" + std::to_string(num_combine_splits) : "") + (static_slots ? "_ss" : "") + (deterministic_slots ? "_ds" : "") + (alias_send ? "_as" : ""), code);
     SM100FP8FP4MegaMoERuntime::launch(runtime, args);
 }
 

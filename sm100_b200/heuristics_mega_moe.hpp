@@ -131,7 +131,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int& block_m, const int& block_n, const int& block_k, const int& store_block_m,
     const int& sf_block_m, const int& sf_block_n,
     const int& num_dispatch_warps, const int& num_epilogue_warps,
-    const bool& fp4_acts = false, const int& sf_vec_size = 32) {
+    const bool& fp4_acts = false, const int& sf_vec_size = 32, const bool& alias_send = false) {
     constexpr int kSmemAlignment = 1024;
     // FP4 activations: packed tokens (0.5 B / element), packed A/B smem tiles, packed L1 output, `128 / (4 * vec)` SF words per BLOCK_K
     const int act_bytes_per_128 = fp4_acts ? 64 : 128;
@@ -174,11 +174,18 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int smem_per_stage = (load_block_m + block_n) * block_k * act_bytes_per_128 / 128 + smem_sfa_per_stage + smem_sfb_per_stage + 2 * 8;
 
     // Fixed total
-    const int smem_fixed = smem_dispatch_size + smem_cd + smem_amax_reduction + smem_barriers + smem_tmem_ptr;
+    // NOTES: with `alias_send` (push dispatch only) the dispatch row buffers live inside the C/D + A + SFA region, which is
+    // idle until DONE; returns {0, 0} if that region is smaller than the row buffers
+    const int smem_fixed = (alias_send ? smem_expert_count_size : smem_dispatch_size) + smem_cd + smem_amax_reduction + smem_barriers + smem_tmem_ptr;
 
     // Select maximum num_stages
-    const int num_stages = (smem_capacity - smem_fixed) / smem_per_stage;
+    int num_stages = (smem_capacity - smem_fixed) / smem_per_stage;
+    // The aliased layout keeps B 1024-byte aligned behind SFA[]
+    while (alias_send and (num_stages * smem_sfa_per_stage) % kSmemAlignment != 0)
+        -- num_stages;
     DG_HOST_ASSERT(num_stages >= 2);
+    if (alias_send and smem_cd + num_stages * (load_block_m * block_k * act_bytes_per_128 / 128 + smem_sfa_per_stage) < smem_send_buffers_size)
+        return {0, 0};
 
     return {num_stages, smem_fixed + num_stages * smem_per_stage};
 }
