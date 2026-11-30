@@ -29,7 +29,7 @@ such runs (nsc-svg-slurm-1 job 3056923, 2026-11-30, SM clock locked at 1965 MHz)
 | 8  | 42.2 | 42.3 | 43.2 | 53.2 | 56.7 |
 | 16 | 49.1 | 46.8 | 47.1 | 61.2 | 76.2 |
 
-(Current code: optimisations 1–20 below. The three runs per cell spread by ±1–4 µs on GPU 0. The W-MXFP4 x A-FP8 kernel's code
+(Current code: optimisations 1–22 below; at these sizes static slots are on, so the task ring (21) and the pull switch (22) are not in the path. The three runs per cell spread by ±1–4 µs on GPU 0. The W-MXFP4 x A-FP8 kernel's code
 path at these sizes is the same as in the previous table (job 3037026, another node: 31.9 / 36.1 / 40.4 / 47.2); the difference
 is node and run variance, not a code change. The upstream baseline and H20 columns come from their own earlier runs.)
 
@@ -56,75 +56,126 @@ host-barrier kineto method is 10–40 µs noisier for this collective kernel and
 
 GPU 0 starts first, so its span contains the wait for the slowest rank (~5–8 µs at M2); the H20 number has the same property.
 
-## W4A4 at larger batches
-
-Kernel span on GPU 0 (same method as the result table, one run per cell, job 3056923), balanced routing, tokens per rank:
-
-| Shape | Format | 32 | 128 | 256 | 512 |
-|---|---|---:|---:|---:|---:|
-| README (E384, H3072, I1280, top-8) | MXFP4 | 89.2 | 96.0 | 108.8 | 134.6 |
-| README | NVFP4 | 91.4 | 99.6 | 114.8 | 146.6 |
-| DeepSeek-V4.1 (E384, H5120, I2304, top-6) | MXFP4 | 168.7 | 175.0 | 189.3 | 225.9 |
-| DeepSeek-V4.1 | NVFP4 | 177.0 | 190.8 | 209.0 | 265.8 |
-
-The W4A4 kernels keep push dispatch at every size (the pull path of optimisation 19 is W-MXFP4 x A-FP8 only). Relative RMSE
-against the torch reference: 0.23–0.25 % at every cell.
-
-## Comparison with GC MoE (W-MXFP4 x A-FP8, 1–512 tokens per rank)
+## Comparison with GC MoE (W4A8, W4A4 MXFP4, W4A4 NVFP4; 1–256 tokens per rank)
 
 GC MoE ([Bruce-Lee-LY/gc-moe](https://github.com/Bruce-Lee-LY/gc-moe) `fp8_fp4_gc_moe`, commit
-[`af5a7a750800954f52b9ff28cc55d945ead48da6`](https://github.com/Bruce-Lee-LY/gc-moe/commit/af5a7a750800954f52b9ff28cc55d945ead48da6))
-against the W-MXFP4 x A-FP8 kernel here (current code, all defaults), same node and job (nsc-svg-slurm-1 job 3056923), EP8,
-SM clock 1965 MHz, symmetric buffers sized for 512 tokens per rank. Both kernels get the same quantised weights and inputs; their
-outputs are bitwise equal at every checked point (1, 32, 128, 256, 512 tokens per rank, both routings, both shapes).
+[`af5a7a750800954f52b9ff28cc55d945ead48da6`](https://github.com/Bruce-Lee-LY/gc-moe/commit/af5a7a750800954f52b9ff28cc55d945ead48da6),
+W-MXFP4 x A-FP8) against the three kernels here (current code, all defaults; W4A8 = W-MXFP4 x A-FP8). EP8 on one 8x B200 node,
+all inter-GPU traffic over NVLink (symmetric memory; no NIC or PCIe P2P path), SM clock locked at 1965 MHz, symmetric buffers
+sized for 512 tokens per rank. Every point runs the four kernels back to back in the same job; three independent jobs on three
+nodes (nsc-svg-slurm-1 jobs 3060237 / 3060238 / 3060239, nodes gpu-163 / gpu-99 / gpu-169, 2026-11-30); each cell is the median
+of the three jobs. The three jobs differ by at most ~2 µs per cell, so differences within ±2 % are noise.
 
 Method: one call captured in a CUDA graph; per replay input copy -> 256 MiB memset (cold L2) -> NCCL all-reduce on the stream
 (aligns the ranks) -> event -> graph replay -> event; 10 warm-up + 30 timed replays, median, GPU 0, µs. Tokens are per rank
-(global M = 8x). Routing: `bala` = every rank sends the same number of rows to every expert, `rand` = random top-k. Communication:
-this kernel pushes rows over NVLink with remote tickets and DONE counters up to 40 expected rows per expert (optimisation 1) and
-pulls them above (optimisation 19); GC MoE uses its own scheme. Differences within ±2 µs are noise (GC MoE alone moves by about
-±3 µs between runs).
+(global M = 8x). Routing: balanced = every rank sends the same number of rows to every expert, random = random top-k. In
+parentheses: difference against GC MoE (negative = faster here).
 
-DeepSeek-V4.1 shape (E384, H5120, I2304, top-6):
+Correctness: W4A8 outputs are bitwise equal to GC MoE at every checked point. Against the pure-torch reference the relative
+RMSE is 0.23–0.25 % for every format and shape (1 / 64 / 128 / 256 tokens per rank); the minimum cosine similarity against
+an fp32 reference of the unquantised problem is 0.976 (W4A8 and GC MoE), 0.950 (MXFP4) and 0.970 (NVFP4), the precision of
+the formats themselves.
 
-| Tokens / rank | bala, here | bala, GC MoE | diff | rand, here | rand, GC MoE | diff |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 61.5 | 64.5 | -4.6% | 69.6 | 76.6 | -9.1% |
-| 2 | 84.0 | 82.7 | +1.5% | 90.1 | 92.9 | -3.0% |
-| 4 | 106.7 | 112.4 | -5.1% | 106.6 | 112.7 | -5.4% |
-| 8 | 139.4 | 144.1 | -3.2% | 143.3 | 144.2 | -0.6% |
-| 16 | 141.3 | 144.4 | -2.1% | 163.9 | 164.6 | -0.4% |
-| 32 | 143.4 | 144.2 | -0.6% | 174.1 | 172.8 | +0.8% |
-| 64 | 145.6 | 144.1 | +1.1% | 182.4 | 175.9 | +3.7% |
-| 128 | 155.8 | 148.2 | +5.1% | 186.4 | 179.2 | +4.0% |
-| 192 | 161.9 | 150.5 | +7.5% | 198.8 | 183.1 | +8.6% |
-| 256 | 168.0 | 160.2 | +4.9% | 200.6 | 188.3 | +6.5% |
-| 384 | 181.3 | 217.8 | -16.7% | 218.1 | 217.9 | +0.1% |
-| 512 | 192.5 | 174.9 | +10.0% | 227.3 | 205.9 | +10.4% |
+GLM-5.3-Flash (E256, H4096, I2048, top-8), balanced routing:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 1 | 53.2 (−14.2%) | 55.1 (−11.1%) | 55.4 (−10.7%) | 62.0 |
+| 2 | 69.7 (−11.3%) | 71.6 (−8.8%) | 73.7 (−6.1%) | 78.5 |
+| 4 | 104.4 (−2.7%) | 104.5 (−2.6%) | 110.6 (+3.0%) | 107.3 |
+| 8 | 104.5 (−2.7%) | 104.5 (−2.7%) | 110.6 (+3.0%) | 107.4 |
+| 16 | 106.4 (−0.8%) | 106.5 (−0.7%) | 112.6 (+4.9%) | 107.3 |
+| 32 | 108.5 (+1.0%) | 107.6 (+0.1%) | 112.6 (+4.9%) | 107.4 |
+| 64 | 112.6 (+2.9%) | 112.6 (+3.0%) | 114.9 (+5.0%) | 109.4 |
+| 128 | 118.8 (+2.7%) | 118.8 (+2.6%) | 127.0 (+9.7%) | 115.7 |
+| 192 | 125.0 (−15.7%) | 116.8 (−21.2%) | 122.9 (−17.1%) | 148.2 |
+| 256 | 129.2 (+1.2%) | 124.8 (−2.2%) | 131.1 (+2.7%) | 127.6 |
 
-README shape (E384, H3072, I1280, top-8):
+GLM-5.3-Flash (E256, H4096, I2048, top-8), random routing:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 1 | 57.4 (−10.0%) | 57.3 (−10.1%) | 59.4 (−7.0%) | 63.8 |
+| 2 | 75.7 (−1.2%) | 73.7 (−3.9%) | 75.7 (−1.3%) | 76.7 |
+| 4 | 86.0 (−3.2%) | 88.2 (−0.8%) | 92.2 (+3.7%) | 88.9 |
+| 8 | 99.1 (−3.8%) | 100.4 (−2.5%) | 104.6 (+1.6%) | 103.0 |
+| 16 | 104.5 (−2.6%) | 106.5 (−0.8%) | 110.6 (+3.1%) | 107.3 |
+| 32 | 106.5 (−0.7%) | 106.6 (−0.7%) | 112.6 (+5.0%) | 107.3 |
+| 64 | 110.7 (+0.3%) | 112.6 (+2.0%) | 115.6 (+4.7%) | 110.4 |
+| 128 | 119.0 (−0.7%) | 118.7 (−0.9%) | 125.0 (+4.3%) | 119.8 |
+| 192 | 129.0 (−14.1%) | 118.9 (−20.8%) | 123.0 (−18.1%) | 150.2 |
+| 256 | 131.0 (+2.7%) | 125.0 (−2.0%) | 131.2 (+2.8%) | 127.6 |
 
-| Tokens / rank | bala, here | bala, GC MoE | diff | rand, here | rand, GC MoE | diff |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 49.0 | 56.1 | -12.8% | 53.3 | 60.2 | -11.5% |
-| 2 | 55.3 | 64.6 | -14.4% | 61.5 | 64.4 | -4.5% |
-| 4 | 73.8 | 78.7 | -6.2% | 66.6 | 70.5 | -5.5% |
-| 8 | 88.1 | 90.9 | -3.1% | 77.9 | 80.7 | -3.5% |
-| 16 | 90.1 | 93.0 | -3.1% | 87.0 | 88.8 | -2.1% |
-| 32 | 92.1 | 93.0 | -0.9% | 90.1 | 93.0 | -3.0% |
-| 64 | 94.3 | 95.0 | -0.8% | 94.2 | 93.0 | +1.3% |
-| 128 | 100.4 | 109.3 | -8.2% | 98.4 | 109.4 | -10.1% |
-| 192 | 112.7 | 139.0 | -18.9% | 110.7 | 142.0 | -22.1% |
-| 256 | 112.7 | 164.6 | -31.5% | 114.7 | 171.8 | -33.3% |
-| 384 | 123.1 | 137.0 | -10.1% | 122.9 | 135.9 | -9.5% |
-| 512 | 139.3 | 162.7 | -14.4% | 137.2 | 160.5 | -14.5% |
+DeepSeek-V4.1 (E384, H5120, I2304, top-6), balanced routing:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 1 | 61.3 (−4.3%) | 59.6 (−7.1%) | 61.4 (−4.2%) | 64.1 |
+| 2 | 83.9 (+4.2%) | 82.0 (+1.9%) | 84.0 (+4.4%) | 80.5 |
+| 4 | 108.5 (−2.5%) | 110.6 (−0.6%) | 115.7 (+3.9%) | 111.3 |
+| 8 | 139.3 (−2.0%) | 139.3 (−2.0%) | 147.4 (+3.7%) | 142.1 |
+| 16 | 140.1 (−1.2%) | 140.2 (−1.2%) | 147.6 (+4.0%) | 141.8 |
+| 32 | 141.3 (−0.5%) | 141.2 (−0.5%) | 149.4 (+5.2%) | 142.0 |
+| 64 | 145.4 (+2.5%) | 143.3 (+1.0%) | 151.6 (+6.8%) | 141.9 |
+| 128 | 153.7 (+5.2%) | 149.5 (+2.4%) | 157.8 (+8.1%) | 146.0 |
+| 192 | 159.8 (+8.0%) | 153.5 (+3.7%) | 164.0 (+10.8%) | 148.0 |
+| 256 | 165.8 (+4.5%) | 159.6 (+0.6%) | 172.0 (+8.4%) | 158.7 |
 
-Summary: the README shape is faster at every point except 64 tokens per rank (+1 %), and 8–33 % faster from 128 tokens per rank.
-DeepSeek-V4.1 is faster or within noise up to 32 tokens per rank and at 384 (balanced), and 4–10 % slower at 64–256 and 512.
-Where that gap sits (128 tokens, phase stamps): the compute phase (first MMA -> last L2 task) takes ~142 µs here against
-~134 µs for GC MoE at the same HBM traffic; per SM the weight stream runs at ~45 GB/s against ~50 GB/s. GC MoE computes on 140
-SMs with 11 stages of BLOCK_K 128 (dispatch runs on 8 other SMs in its own green context); the same split, the same BLOCK_K and
-in-flight bytes here are slower (see "Tried and kept off").
+DeepSeek-V4.1 (E384, H5120, I2304, top-6), random routing:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 1 | 69.4 (−3.9%) | 65.5 (−9.3%) | 65.6 (−9.1%) | 72.2 |
+| 2 | 90.0 (+1.6%) | 83.9 (−5.2%) | 85.9 (−3.0%) | 88.5 |
+| 4 | 108.4 (+1.0%) | 110.5 (+3.0%) | 114.7 (+6.9%) | 107.3 |
+| 8 | 141.4 (−0.3%) | 141.3 (−0.4%) | 149.5 (+5.4%) | 141.9 |
+| 16 | 163.7 (+1.8%) | 161.8 (+0.6%) | 170.0 (+5.7%) | 160.8 |
+| 32 | 174.0 (+1.9%) | 172.1 (+0.7%) | 180.4 (+5.6%) | 170.8 |
+| 64 | 182.4 (+4.4%) | 178.2 (+2.0%) | 188.4 (+7.9%) | 174.7 |
+| 128 | 186.2 (+5.4%) | 179.2 (+1.4%) | 192.5 (+8.9%) | 176.8 |
+| 192 | 198.6 (+8.7%) | 190.5 (+4.3%) | 204.8 (+12.1%) | 182.7 |
+| 256 | 198.7 (+7.3%) | 190.4 (+2.9%) | 204.9 (+10.7%) | 185.1 |
+
+README shape (E384, H3072, I1280, top-8), balanced routing:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 1 | 47.2 (−15.9%) | 47.1 (−16.0%) | 49.1 (−12.5%) | 56.1 |
+| 2 | 55.3 (−13.8%) | 57.2 (−10.7%) | 59.4 (−7.4%) | 64.1 |
+| 4 | 71.7 (−6.1%) | 71.8 (−6.0%) | 75.6 (−0.9%) | 76.3 |
+| 8 | 86.0 (−5.4%) | 90.1 (−0.8%) | 94.0 (+3.4%) | 90.9 |
+| 16 | 87.9 (−3.3%) | 90.3 (−0.6%) | 94.2 (+3.6%) | 90.9 |
+| 32 | 88.1 (−3.4%) | 92.2 (+1.1%) | 94.3 (+3.4%) | 91.2 |
+| 64 | 92.2 (−0.8%) | 96.3 (+3.6%) | 98.3 (+5.8%) | 92.9 |
+| 128 | 98.3 (−10.1%) | 100.3 (−8.3%) | 102.4 (−6.3%) | 109.4 |
+| 192 | 108.6 (−22.4%) | 108.6 (−22.4%) | 112.6 (−19.5%) | 139.9 |
+| 256 | 110.6 (−32.8%) | 106.4 (−35.3%) | 110.6 (−32.8%) | 164.6 |
+
+README shape (E384, H3072, I1280, top-8), random routing:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 1 | 53.2 (−8.3%) | 49.4 (−14.8%) | 51.2 (−11.7%) | 58.0 |
+| 2 | 61.4 (−4.4%) | 59.2 (−7.8%) | 59.4 (−7.6%) | 64.2 |
+| 4 | 65.4 (−7.3%) | 65.5 (−7.1%) | 67.5 (−4.2%) | 70.5 |
+| 8 | 76.0 (−5.5%) | 80.7 (+0.3%) | 82.1 (+2.1%) | 80.4 |
+| 16 | 84.2 (−4.8%) | 90.0 (+1.8%) | 92.1 (+4.2%) | 88.4 |
+| 32 | 88.1 (−5.1%) | 92.1 (−0.8%) | 94.2 (+1.5%) | 92.9 |
+| 64 | 92.1 (−1.0%) | 96.2 (+3.4%) | 96.3 (+3.5%) | 93.0 |
+| 128 | 96.3 (−13.5%) | 100.4 (−9.8%) | 102.3 (−8.0%) | 111.2 |
+| 192 | 108.4 (−22.6%) | 108.4 (−22.7%) | 112.6 (−19.6%) | 140.1 |
+| 256 | 110.7 (−35.9%) | 106.5 (−38.3%) | 110.6 (−35.9%) | 172.6 |
+
+Summary (60 points per format; faster than GC MoE by more than 2 % / within ±2 % / slower by more than 2 %):
+
+| Kernel | Faster | Within ±2 % | Slower |
+|---|---:|---:|---:|
+| W4A8 | 31 | 17 | 12 |
+| W4A4 MXFP4 | 25 | 26 | 9 |
+| W4A4 NVFP4 | 19 | 4 | 37 |
+
+The README shape is faster or within noise at 1–4 tokens per rank and 6–38 % faster from 128 tokens per rank in all three formats;
+GLM-5.3-Flash W4A8 and MXFP4 are within ±3 % of GC MoE except 1 token (7–14 % faster) and 192 (14–21 % faster, a GC MoE slow
+point), NVFP4 is 2–10 % slower from 4 tokens per rank except 192;
+DeepSeek-V4.1 is 2–9 % slower at 64–256 tokens per rank for W4A8 (1–4 % for MXFP4). Where that gap sits (W4A8, 128 tokens,
+phase stamps): compute (first MMA -> last L2 task) 145 µs here against 134.5 µs for GC MoE, tokens ready 24.7 against 19.7 µs.
+The FP8-activation kernel's FP4 weights occupy 8-bit smem containers, so it keeps half the in-flight weight bytes per stage of
+the W4A4 kernels; GC MoE computes on 140 SMs with 11 stages of BLOCK_K 128, and the same split, BLOCK_K and in-flight bytes
+here are slower (see "Tried and kept off"). NVFP4 moves twice the scale-factor words of MXFP4 and is up to 8 % slower than MXFP4.
 
 ## End-to-end: frontend + MegaMoE (forced-balanced), 2026-09-28
 
@@ -181,6 +232,8 @@ memcpy nodes 3 µs, so the E2E overhead over the kernel is ~8 µs at this scale.
 | 18 | BLOCK_M by expected rows per expert e (GC MoE's thresholds): 16 up to e 10, 32 up to e 24, 64 with two epilogue warpgroups up to e 48 (was: 32 up to 16.5, 64 with one warpgroup up to 32.5). At e 21 BLOCK_M 64 left 4 pipeline stages and one epilogue warpgroup | heuristics | README shape 128 tokens / rank 104 -> 98–100 µs; 3–8 µs at 32–48 rows per expert |
 | 19 | Pull dispatch above 40 expected rows per expert (W-MXFP4 x A-FP8): the pull path's per-block arrival counts let L1 start on the blocks whose rows are in, while push waits for every rank's DONE; below 40 rows push stays faster | `DG_SM100_PUSH_DISPATCH` (default auto) | README shape 384 / 512 tokens / rank 139 / 152 -> 123 / 139 µs; DeepSeek-V4.1 384 / 512: 201 / 211 -> 181 / 193 µs |
 | 20 | W4A4 kernels: optimisations 12 (cache hints), 15 (aliased send buffers), 16 (fast push) and the weight layout of 14 with 256-element atoms (`relayout_weights_k128_for_mega_moe(..., atom_bytes=128)`, required by `fp4_fp4_mega_moe`: one 128 B swizzle atom of a weight tile is one contiguous 16 KB block) | — | 4–10 % at 1–256 tokens per rank (both W4A4 formats, both shapes; kernel span, job 3055034) |
+| 21 | Task ring: one scheduler warp per CTA runs the (expert, block) schedule once and publishes each task (expert, K blocks, M, N, token count, pool offset) into a 16-slot shared-memory ring; the token / weight loaders, MMA and epilogue warps read the ring instead of each running the scheduler (idle gaps between tasks per cluster 18.5 -> 11 µs at DeepSeek-V4.1, 128 tokens per rank). Off with static slots (tiny M), where the closed-form schedule of 8 is used | `DG_SM100_TASK_RING` | median 1.0–1.4 %, up to 5 % (both kernels, 1–256 tokens per rank, three-job medians) |
+| 22 | W4A4 kernels: pull dispatch above 40 expected rows per expert (the rule of 19; they pushed at every size before) | `DG_SM100_PUSH_DISPATCH` (default auto) | MXFP4 at 512 / 2048 tokens per rank 8–12 % / 18–24 % faster |
 
 Phase breakdown (`--phase-stamps`, globaltimer, GPU 0, M2 MXFP4, µs from kernel entry, 2026-09-24 state): pushes issued 4.4 |
 DONE signalled ~6-8 | DONE acquired ~9 | first math task ~9.5 | last L1 end ~16.5 | last L2 end ~20.5 | all ranks' L2 done ~26 (wait
@@ -269,6 +322,8 @@ shorter dispatch chain, not more MMA throughput.
   MoE; 6–10 µs slower at 64–512 tokens per rank on DeepSeek-V4.1, measured a third time); the pull dispatch copying rows
   through registers instead of TMA via shared memory (frees the row buffers for a stage, 2–4 µs slower than the TMA pull);
   BLOCK_M 96 / 128 below 48 rows per expert (10–20 µs slower); one epilogue warpgroup at BLOCK_M 64 (3–8 µs slower).
+- **With the task ring (21)**, all correct, slower or neutral, removed: delaying the second task wave by a fixed lag (with and
+  without the ring), 16 / 24 / 48 epilogue warps' worth of work per dispatch round, a single DONE poller per cluster.
 - **Concurrent SF / metadata stores with the row's bulk store**: within noise.
 - **L2 slots offset by half a grid** (static slots; L2 tasks start at SM 74 so that at tiny M they sit on SMs without L1 work
   and their weights stream during L1): L2 task time drops (MXFP4 M2 4.4 -> 3.1 µs) but the L2 phase does not move (it is bound

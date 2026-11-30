@@ -32,6 +32,7 @@ public:
         bool static_slots;
         bool deterministic_slots;
         bool alias_send;
+        bool task_ring;
         MegaMoEConfig config;
 
         // Runtime arguments
@@ -80,7 +81,7 @@ static void __instantiate_kernel() {{
         {},
         {}, {}, {},
         {}, {}, {},
-        {}, {}
+        {}, {}, {}
     >);
 }};
 )", args.num_max_tokens_per_rank,
@@ -105,6 +106,7 @@ static void __instantiate_kernel() {{
     args.static_slots ? "true" : "false",
     args.deterministic_slots ? "true" : "false",
     args.alias_send ? "true" : "false",
+    args.task_ring ? "true" : "false",
     args.config.block_k_l2);
     }
 
@@ -209,13 +211,17 @@ static void sm100_fp4_fp4_mega_moe(
                                                            num_experts_per_rank, 0);
 
     // Counter-based synchronisation knobs (see the kernel):
-    //   DG_SM100_PUSH_DISPATCH (default 1): push dispatch + DONE flags instead of NVLink barrier #1 + pull
+    //   DG_SM100_PUSH_DISPATCH (default auto, see below): push dispatch + DONE flags instead of NVLink barrier #1 + pull
     //   DG_SM100_NO_CLEAN_BARRIER (default 1, needs push): parity-rotated pool, no barrier #3
     //   DG_SM100_PHASE_STAMPS_PTR: device address (decimal) of 32 x u64 globaltimer stamp slots
     // The fixed-stride push pool must hold every routed row of an expert in the worst case (all ranks' tokens)
     const int num_pool_parity_slots = get_env<int>("DG_SM100_NO_CLEAN_BARRIER", 1) != 0 ? 2 : 1;
     const int push_blocks_per_expert = (config.num_max_pool_tokens / config.block_m) / (num_experts_per_rank * num_pool_parity_slots);
-    bool push_dispatch = get_env<int>("DG_SM100_PUSH_DISPATCH", 1) != 0;
+    // Push while an expert expects at most 40 rows, pull above (same rule as the FP8 x FP4 kernel; MXFP4 at 512 / 2048
+    // tokens per rank: 8-12 % / 18-24 % faster with pull); DG_SM100_PUSH_DISPATCH=0/1 forces one
+    const float num_expected_rows_per_expert = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
+    const int push_env = get_env<int>("DG_SM100_PUSH_DISPATCH", -1);
+    bool push_dispatch = push_env < 0 ? num_expected_rows_per_expert <= 40 : push_env != 0;
     if (push_dispatch and num_tokens * num_ranks > push_blocks_per_expert * config.block_m) {
         if (get_env<int>("DG_JIT_DEBUG"))
             printf("SM100 push dispatch disabled: %d x %d rows exceed the %d-row pool stride\n",
@@ -289,6 +295,7 @@ static void sm100_fp4_fp4_mega_moe(
         .static_slots = static_slots,
         .deterministic_slots = deterministic_slots,
         .alias_send = alias_send,
+        .task_ring = get_env<int>("DG_SM100_TASK_RING", 1) != 0,  // task ring (default on; 0 = every role runs the scheduler)
         .config = config,
         .y = y.data_ptr(),
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats_ptr,
@@ -311,7 +318,7 @@ static void sm100_fp4_fp4_mega_moe(
     const auto code = SM100FP4FP4MegaMoERuntime::generate(args);
     const auto runtime = compiler->build(std::string("sm100_fp4_fp4_mega_moe") + (push_dispatch ? "_push" : "") +
                                          (no_clean_barrier ? "_rot" : "") + (phase_stamps != nullptr ? "_stamps" : "") +
-                                         (num_combine_splits > 0 ? "_cs" + std::to_string(num_combine_splits) : "") + (static_slots ? "_ss" : "") + (deterministic_slots ? "_ds" : "") + (alias_send ? "_as" : ""), code);
+                                         (num_combine_splits > 0 ? "_cs" + std::to_string(num_combine_splits) : "") + (static_slots ? "_ss" : "") + (deterministic_slots ? "_ds" : "") + (alias_send ? "_as" : "") + (get_env<int>("DG_SM100_TASK_RING", 1) != 0 ? "_tr" : ""), code);
     SM100FP4FP4MegaMoERuntime::launch(runtime, args);
 }
 

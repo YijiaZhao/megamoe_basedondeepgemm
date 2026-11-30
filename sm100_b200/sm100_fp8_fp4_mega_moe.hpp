@@ -31,6 +31,7 @@ public:
         bool static_slots;
         bool deterministic_slots;
         bool alias_send;
+        bool task_ring;
         MegaMoEConfig config;
 
         // Runtime arguments
@@ -77,7 +78,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {}, {},
-        {}, {}, {}, {}
+        {}, {}, {}, {}, {}
     >);
 }};
 )", args.num_max_tokens_per_rank,
@@ -100,7 +101,8 @@ static void __instantiate_kernel() {{
     args.num_combine_splits,
     args.static_slots ? "true" : "false",
     args.deterministic_slots ? "true" : "false",
-    args.alias_send ? "true" : "false");
+    args.alias_send ? "true" : "false",
+    args.task_ring ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -273,6 +275,7 @@ static void sm100_fp8_fp4_mega_moe(
         .static_slots = static_slots,
         .deterministic_slots = deterministic_slots,
         .alias_send = alias_send,
+        .task_ring = get_env<int>("DG_SM100_TASK_RING", 1) != 0,  // task ring (default on; 0 = every role runs the scheduler)
         .config = config,
         .y = y.data_ptr(),
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats_ptr,
@@ -295,7 +298,7 @@ static void sm100_fp8_fp4_mega_moe(
     const auto code = SM100FP8FP4MegaMoERuntime::generate(args);
     const auto runtime = compiler->build(std::string("sm100_fp8_fp4_mega_moe") + (push_dispatch ? "_push" : "") +
                                          (no_clean_barrier ? "_rot" : "") + (phase_stamps != nullptr ? "_stamps" : "") +
-                                         (num_combine_splits > 0 ? "_cs" + std::to_string(num_combine_splits) : "") + (static_slots ? "_ss" : "") + (deterministic_slots ? "_ds" : "") + (alias_send ? "_as" : ""), code);
+                                         (num_combine_splits > 0 ? "_cs" + std::to_string(num_combine_splits) : "") + (static_slots ? "_ss" : "") + (deterministic_slots ? "_ds" : "") + (alias_send ? "_as" : "") + (get_env<int>("DG_SM100_TASK_RING", 1) != 0 ? "_tr" : ""), code);
     SM100FP8FP4MegaMoERuntime::launch(runtime, args);
 }
 

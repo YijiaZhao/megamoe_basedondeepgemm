@@ -39,6 +39,7 @@ template <
     bool kStaticSlots,
     bool kDeterministicSlots,
     bool kAliasSendBuffer,
+    bool kTaskRing,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -120,6 +121,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // DONE broadcast to this CTA's task roles: [0, kNumExpertsPerRank) local expert counts, [64] flag (0 -> 1 once DONE was acquired)
     DG_STATIC_ASSERT(kNumExpertsPerRank <= 64, "DONE broadcast: at most 64 local experts");
     __shared__ __align__(16) uint32_t smem_done_bcast[65];
+    // Task ring (multi-wave schedules, `kTaskRing`): warp `kNumDispatchWarps + 3` runs the scheduler once per CTA and publishes
+    // each task (phase, expert, K blocks, m, n, the expert's token count and pool block offset) into a shared-memory ring;
+    // the loaders, the MMA warp and the epilogue read it instead of each running the scheduler between their tasks
+    constexpr bool kUseTaskRing = kTaskRing and not kStaticSlots;
+    constexpr uint32_t kNumRingSlots = 16;
+    __shared__ __align__(16) uint32_t smem_task_ring[kUseTaskRing ? kNumRingSlots * 8 : 1];
+    __shared__ __align__(8) uint64_t smem_ring_bars[kUseTaskRing ? kNumRingSlots * 2 : 2];
+    const auto ring_full = [&](const uint32_t& i) { return reinterpret_cast<Barrier*>(smem_ring_bars + i); };
+    const auto ring_empty = [&](const uint32_t& i) { return reinterpret_cast<Barrier*>(smem_ring_bars + kNumRingSlots + i); };
     if (warp_idx == 0) {
         if (lane_idx == 0) stamp_min(0);
         if (lane_idx == 0) smem_done_bcast[64] = 0u, smem_done_bcast[63] = 0u;
@@ -367,6 +377,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             #pragma unroll
             for (uint32_t i = 0; i < kNumEpilogueWarps * 2; ++ i)
                 combine_barriers[i]->init(1);
+            if constexpr (kUseTaskRing) {
+                // Consumers per slot: the two loader warps, the epilogue warps and (leader CTA only) the MMA warp
+                for (uint32_t i = 0; i < kNumRingSlots; ++ i) {
+                    ring_full(i)->init(1);
+                    ring_empty(i)->init(2 + kNumEpilogueWarps + (is_leader_cta ? 1 : 0));
+                }
+            }
         }
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 3) {
@@ -450,6 +467,29 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     const auto pool_block_of = [&](const uint32_t& local_expert_idx, const uint32_t& m_block_idx) {
         return kPushDispatch ? strided_pool_block_p(task_pool_parity, local_expert_idx, m_block_idx)
                              : scheduler.get_current_pool_block_offset() + m_block_idx;
+    };
+
+    // A role's task loop: the scheduler itself, or the task ring
+    const auto for_each_task = [&](auto&& func) {
+        if constexpr (kUseTaskRing) {
+            scheduler.fetch_expert_recv_count();
+            for (uint32_t it = 0; ; ++ it) {
+                const uint32_t slot = it % kNumRingSlots;
+                ring_full(slot)->wait((it / kNumRingSlots) & 1);
+                const uint32_t* w = smem_task_ring + slot * 8;
+                const uint32_t task_phase = w[0], e = w[1], nk = w[2], m = w[3], n = w[4], nt = w[5], pbo = w[6];
+                __syncwarp();
+                if (lane_idx == 0)
+                    ring_empty(slot)->arrive();
+                if (task_phase == 0)
+                    break;
+                scheduler.current_local_expert_idx = e, scheduler.current_num_tokens = nt;
+                scheduler.m_block_idx = m, scheduler.n_block_idx = n, scheduler.current_pool_block_offset = pbo;
+                func(static_cast<sched::BlockPhase>(task_phase), e, nk, m, n);
+            }
+        } else {
+            scheduler.for_each_block(func);
+        }
     };
 
     // MMA pipeline and TMA phases
@@ -1044,7 +1084,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         // GEMM TMA load warp for tokens with SFA
         enter_task_role();
-        scheduler.for_each_block([&](const sched::BlockPhase& block_phase,
+        for_each_task([&](const sched::BlockPhase& block_phase,
                                      const uint32_t& local_expert_idx,
                                      const uint32_t& num_k_blocks,
                                      const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
@@ -1128,7 +1168,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // GEMM TMA load warp for weights with SF (static slots: starts streaming an expert's weights as soon as
         // its live count is nonzero, i.e. during the dispatch)
         enter_task_role(/* peek_counts */ true);
-        scheduler.for_each_block([&](const sched::BlockPhase& block_phase,
+        for_each_task([&](const sched::BlockPhase& block_phase,
                                      const uint32_t& local_expert_idx,
                                      const uint32_t& num_k_blocks,
                                      const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
@@ -1220,7 +1260,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             unsigned long long span_first_t0 = 0, span_last_end = 0, span_gap_sum = 0;
             const auto role_t0 = stamp_now();
             enter_task_role();
-        scheduler.for_each_block([&](const sched::BlockPhase& block_phase,
+        for_each_task([&](const sched::BlockPhase& block_phase,
                                          const uint32_t& local_expert_idx,
                                          const uint32_t& num_k_blocks,
                                          const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
@@ -1324,6 +1364,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
+        // Task ring producer: the CTA's whole schedule, one scheduler run, a slot per task (phase 0 ends the ring)
+        if constexpr (kUseTaskRing) {
+            enter_task_role();
+            uint32_t it = 0;
+            const auto publish = [&](const uint32_t& task_phase, const uint32_t& e, const uint32_t& nk,
+                                     const uint32_t& m, const uint32_t& n, const uint32_t& nt, const uint32_t& pbo) {
+                const uint32_t slot = it % kNumRingSlots;
+                ring_empty(slot)->wait(((it / kNumRingSlots) & 1) ^ 1);
+                if (lane_idx == 0) {
+                    uint32_t* w = smem_task_ring + slot * 8;
+                    w[0] = task_phase, w[1] = e, w[2] = nk, w[3] = m, w[4] = n, w[5] = nt, w[6] = pbo;
+                    ring_full(slot)->arrive();
+                }
+                __syncwarp();
+                ++ it;
+            };
+            scheduler.for_each_block([&](const sched::BlockPhase& block_phase, const uint32_t& local_expert_idx,
+                                         const uint32_t& num_k_blocks, const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
+                publish(static_cast<uint32_t>(block_phase), local_expert_idx, num_k_blocks, m_block_idx, n_block_idx,
+                        scheduler.current_num_tokens, scheduler.current_pool_block_offset);
+            });
+            publish(0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        }
+
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();
@@ -1363,7 +1427,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         uint32_t current_iter_idx = 0;
         enter_task_role();
         uint32_t total_l2_tasks_cached = ~0u;
-        scheduler.for_each_block([&](const sched::BlockPhase& block_phase,
+        for_each_task([&](const sched::BlockPhase& block_phase,
                                      const uint32_t& local_expert_idx,
                                      const uint32_t& num_k_blocks,
                                      const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
