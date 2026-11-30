@@ -11,9 +11,9 @@ GPU 0, median of the last 3 of 30 streamed replays, µs at global M = 2 / 4 / 8 
 
 | Platform | Kernel | M2 | M4 | M8 | M16 |
 |---|---|---:|---:|---:|---:|
-| 8x B200 (1965 MHz) | W4A4 MXFP4, `sm100_b200/` | 33.6 | 36.9 | 42.3 | 46.8 |
-| 8x B200 (1965 MHz) | W4A4 NVFP4, `sm100_b200/` | 34.6 | 37.3 | 43.2 | 47.1 |
-| 8x B200 (1965 MHz) | W-MXFP4 x A-FP8, `sm100_b200/` | 34.5 | 34.9 | 42.2 | 49.1 |
+| 8x B200 (1965 MHz) | W4A4 MXFP4, `sm100_b200/` | 32.6 | 37.7 | 41.6 | 46.8 |
+| 8x B200 (1965 MHz) | W4A4 NVFP4, `sm100_b200/` | 32.1 | 38.9 | 38.1 | 47.3 |
+| 8x B200 (1965 MHz) | W-MXFP4 x A-FP8, `sm100_b200/` | 32.4 | 37.1 | 42.2 | 46.8 |
 | 8x H20-3e (1830 MHz) | MXFP4 fused | 38.8 | 47.4 | 56.7 | 76.2 |
 | 8x H20-3e (1830 MHz) | QoQ (W4A8-int) fused | 37.1 | 45.2 | 54.0 | 72.6 |
 | 8x RTX 6000D (PCIe P2P) | W4A8 (MXFP4 x MXFP8), `sm120_6000d/` | 49.4 | 62.0 | 78.9 | 116.7 |
@@ -56,7 +56,7 @@ The workload is decode-size: 1–2 tokens per expert per rank, so every GEMM til
 128–256 weight rows. Almost no math; the kernel time is a chain of latencies (NVLink round trips, HBM weight
 streaming, intra-kernel dependencies) plus the wait for the slowest rank. The optimisation work followed four
 principles; the per-item tables with the measured effect of each change are in
-[docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) (B200, items 1–11) and
+[docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) (B200, items 1–22) and
 [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.md) (H20, env-knob table).
 
 **1. Remove cross-rank round trips.** Each NVLink barrier costs a full round trip plus the wait for the slowest rank.
@@ -86,20 +86,6 @@ computed once). The combine work is split into (token, 512 B chunk) items over a
 that the 16-token slab is the N = 16 operand; 2-CTA `tcgen05` block-scaled MMA with UTCCP-loaded scale planes (B200);
 K block 512 for the packed-FP4 rows (one 128 B swizzle atom per stage, 6 instead of 12 stages per L1 task); QoQ on
 H20 folds the second scale into the int8 weight at decode time.
-
-**Where the remaining time goes** (B200, MXFP4, M8, kernel-internal `globaltimer` stamps, the rank that enters last so
-no cross-rank wait is included; ~39 µs total):
-
-| Segment | ~µs | Bound by |
-|---|---:|---|
-| Dispatch chain: remote row write + completion wait + DONE | 7 | one NVLink round trip (latency, not bandwidth) |
-| L1 phase: 160 CTA tasks on 148 SMs, 2 waves | 11 | HBM streaming of W1 during the first wave; the second wave overlaps with the W2 prefetch |
-| L1 -> L2 hand-off + L2 phase | 5 | dependency wait + W2 streaming + remote BF16 stores |
-| DONE2 wait + combine | 5 | the slowest rank, one more NVLink round trip |
-| Kernel entry, barriers, cleanup | rest | |
-
-What GPU 0 reads on top of that (5–9 µs) is the wait for the other ranks to enter the kernel, i.e. launch skew outside
-the kernel.
 
 **Tried and dropped** (each measured on 8 ranks, details and numbers in the B200 document): half-N tiles (BLOCK_N 64,
 twice the tasks; a task is not shorter, the per-stage overhead dominates), split-K for the second L1 wave (correct;
@@ -335,9 +321,8 @@ Per-platform result documents (one table + measurement method + reproduce each):
 | Platform | Kernels | Mega-only, forced-balanced, GPU 0, µs at global M = 2 / 4 / 8 / 16 | Document |
 |---|---|---|---|
 | 8x H20-3e (SM90, 1830 MHz) | MXFP4 / QoQ fused (this repo) | 38.8 / 47.4 / 56.7 / 76.2 (MXFP4), 37.1 / 45.2 / 54.0 / 72.6 (QoQ) | [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.md) |
-| 8x B200 (SM100, 1965 MHz) | W-MXFP4xA-FP8 (optimised upstream kernel) / W4A4 MXFP4 / W4A4 NVFP4 (new kernels) (`sm100_b200/`, on AichenF DeepGEMM `megamoe_nvfp4_dev`) | 34.5 / 34.9 / 42.2 / 49.1 (FP8 act), 33.6 / 36.9 / 42.3 / 46.8 (MXFP4), 34.6 / 37.3 / 43.2 / 47.1 (NVFP4) | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
-| 8x B200 (SM100, 1965 MHz) | Upstream baseline: [deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) main `78b6900` W-MXFP4xA-FP8 `fp8xfp4` MegaMoE, kernel unmodified | 47.2 / 50.5 / 53.2 / 61.2 | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
-| 8x B200 (SM100, 1965 MHz) | **E2E** (frontend kernel + forced-balanced memcpy + MegaMoE, one CUDA graph): W-MXFP4xA-FP8 / W4A4 MXFP4 / W4A4 NVFP4 | 44.0 / 48.5 / 53.8 / 63.0 (FP8 act), 40.8 / 44.8 / 51.5 / 58.9 (MXFP4), 41.7 / 46.4 / 52.3 / 60.0 (NVFP4) | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
+| 8x B200 (SM100, 1965 MHz) | W-MXFP4xA-FP8 (optimised upstream kernel) / W4A4 MXFP4 / W4A4 NVFP4 (new kernels) (`sm100_b200/`, on AichenF DeepGEMM `megamoe_nvfp4_dev`) | 32.4 / 37.1 / 42.2 / 46.8 (FP8 act), 32.6 / 37.7 / 41.6 / 46.8 (MXFP4), 32.1 / 38.9 / 38.1 / 47.3 (NVFP4) | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
+| 8x B200 (SM100, 1965 MHz) | Upstream baseline: [deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) main `78b6900` W-MXFP4xA-FP8 `fp8xfp4` MegaMoE, kernel unmodified | 50.5 / 49.1 / 56.3 / 61.9 | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
 | 8x H20-3e (SM90, 1830 MHz) | **E2E** (same graph, padding rows unrouted): MXFP4 / QoQ fused | 44.6 / 54.0 / 62.2 / 80.9 (MXFP4), 44.8 / 54.2 / 60.4 / 80.6 (QoQ) | [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.md) |
 | 8x RTX 6000D (SM120, PCIe P2P, clocks not locked) | W4A8 / W4A4 MXFP4 / W4A4 NVFP4 `fp4_mega_moe_sm120` (CUDA events, cold L2) | 49.4 / 62.0 / 78.9 / 116.7 (W4A8), 48.5 / 61.0 / 78.0 / 115.9 (MXFP4), 50.0 / 62.6 / 80.5 / 121.2 (NVFP4) | [docs/SM120_MEGAMOE_RESULTS.md](docs/SM120_MEGAMOE_RESULTS.md) |
 

@@ -19,25 +19,24 @@ Scale: Experts 384 (48 local per rank), Hidden 3072, Intermediate 1280, top-8, E
 active rank; M2 / M4 = ranks 0,4 / 0,1,4,5; M16 = 2 tokens per rank). Forced-balanced routing (`expert = s*48 + (g + 7s) % 48`,
 weight 1/8), the same rule as the H20 table.
 
-Kernel span on GPU 0, µs, median of the last 3 of 30 streamed replays, and (for the optimised kernels) the median of three
-such runs (nsc-svg-slurm-1 job 3056923, 2026-11-30, SM clock locked at 1965 MHz):
+Kernel span on GPU 0, µs, median of the last 3 of 30 streamed replays; each cell is the median of three jobs on three nodes
+(nsc-svg-slurm-1 jobs 3063926 / 3063927 / 3063928, nodes gpu-62 / gpu-147 / gpu-187, 2026-11-30, SM clock locked at 1965 MHz),
+all four columns run back to back in each job with the current code (c3a3df9):
 
-| Global M | W-MXFP4 x A-FP8 (optimised upstream kernel) | W4A4 MXFP4 (new kernel) | W4A4 NVFP4 (new kernel) | W-MXFP4 x A-FP8, upstream baseline (DeepGEMM main `78b6900`) | H20 MXFP4 Mega-only (1830 MHz, [H20 doc](H20_MEGAMOE_RESULTS.md)) |
-|---|---:|---:|---:|---:|---:|
-| 2  | 34.5 | 33.6 | 34.6 | 47.2 | 38.8 |
-| 4  | 34.9 | 36.9 | 37.3 | 50.5 | 47.4 |
-| 8  | 42.2 | 42.3 | 43.2 | 53.2 | 56.7 |
-| 16 | 49.1 | 46.8 | 47.1 | 61.2 | 76.2 |
+| Global M | W-MXFP4 x A-FP8 (W4A8, optimised upstream kernel) | W4A4 MXFP4 (new kernel) | W4A4 NVFP4 (new kernel) | W-MXFP4 x A-FP8, upstream baseline (DeepGEMM main `78b6900`) |
+|---|---:|---:|---:|---:|
+| 2  | 32.4 | 32.6 | 32.1 | 50.5 |
+| 4  | 37.1 | 37.7 | 38.9 | 49.1 |
+| 8  | 42.2 | 41.6 | 38.1 | 56.3 |
+| 16 | 46.8 | 46.8 | 47.3 | 61.9 |
 
-(Current code: optimisations 1–22 below; at these sizes static slots are on, so the task ring (21) and the pull switch (22) are not in the path. The three runs per cell spread by ±1–4 µs on GPU 0. The W-MXFP4 x A-FP8 kernel's code
-path at these sizes is the same as in the previous table (job 3037026, another node: 31.9 / 36.1 / 40.4 / 47.2); the difference
-is node and run variance, not a code change. The upstream baseline and H20 columns come from their own earlier runs.)
+At these sizes static slots are on, so the task ring (21) and the pull switch (22) are not in the path. The three jobs agree
+within 1–5 µs per cell except two NVFP4 cells with one rank entering late: M4 70.5 in job 3063927 (37.7 / 38.9 in the others)
+and M8 31.9 in job 3063928 (GPU 0 entered last; 38.1 / 41.9 in the others); the median keeps the two consistent jobs' range.
+H20 numbers: [H20 doc](H20_MEGAMOE_RESULTS.md).
 
 Correctness: every cell has a relative RMSE of 0.23–0.25 % on every rank against a pure-torch reference (dequantised inputs,
 fp32 matmul, bf16-rounded gate/up with clamp 10, SwiGLU, the kernel's own per-group requantisation rule for the intermediate).
-
-Unoptimised starting point (the same kernels on their original barrier/pull path, event-based timing that also contains ~10 µs
-of launch gaps): 56 / 57 / 62 / 68 (FP8 act), 56 / 57 / 64 / 67 (MXFP4), 59 / 60 / 67 / 73 (NVFP4).
 
 Upstream baseline column: the official [deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) `main` at `78b6900` (2026-09, includes the
 26/09 release), W4A8 `fp8xfp4` MegaMoE kernel without modification, built in the same container (needs the `elfutils` headers on the include
@@ -56,7 +55,7 @@ host-barrier kineto method is 10–40 µs noisier for this collective kernel and
 
 GPU 0 starts first, so its span contains the wait for the slowest rank (~5–8 µs at M2); the H20 number has the same property.
 
-## Comparison with GC MoE (W4A8, W4A4 MXFP4, W4A4 NVFP4; 1–256 tokens per rank)
+## Comparison with GC MoE (W4A8, W4A4 MXFP4, W4A4 NVFP4; 1–2048 tokens per rank)
 
 GC MoE ([Bruce-Lee-LY/gc-moe](https://github.com/Bruce-Lee-LY/gc-moe) `fp8_fp4_gc_moe`, commit
 [`af5a7a750800954f52b9ff28cc55d945ead48da6`](https://github.com/Bruce-Lee-LY/gc-moe/commit/af5a7a750800954f52b9ff28cc55d945ead48da6),
@@ -160,7 +159,7 @@ README shape (E384, H3072, I1280, top-8), random routing:
 | 192 | 108.4 (−22.6%) | 108.4 (−22.7%) | 112.6 (−19.6%) | 140.1 |
 | 256 | 110.7 (−35.9%) | 106.5 (−38.3%) | 110.6 (−35.9%) | 172.6 |
 
-Summary (60 points per format; faster than GC MoE by more than 2 % / within ±2 % / slower by more than 2 %):
+Summary, 1–256 tokens per rank (60 points per format; faster than GC MoE by more than 2 % / within ±2 % / slower by more than 2 %):
 
 | Kernel | Faster | Within ±2 % | Slower |
 |---|---:|---:|---:|
@@ -177,36 +176,86 @@ The FP8-activation kernel's FP4 weights occupy 8-bit smem containers, so it keep
 the W4A4 kernels; GC MoE computes on 140 SMs with 11 stages of BLOCK_K 128, and the same split, BLOCK_K and in-flight bytes
 here are slower (see "Tried and kept off"). NVFP4 moves twice the scale-factor words of MXFP4 and is up to 8 % slower than MXFP4.
 
-## End-to-end: frontend + MegaMoE (forced-balanced), 2026-09-28
+### Larger batches (384–2048 tokens per rank)
 
-Same method as the H20 E2E rows: the Fable frontend kernel (bf16 router logits in fp32, deterministic top-8, softmax over the 8
-logits, activation quantisation written straight into the MegaMoE input views), then one D2D memcpy node that overrides its
-routing with the forced-balanced assignment (`slot s -> rank s`, expert `s * 48 + (g + 7 s) % 48`, weight 1/8), then the MegaMoE
-kernel, all in one CUDA graph. The frontend is the H20 `router_cc_lean_kernel` (CUDA-core K-split router, 128 router CTAs x 3
-experts on the 148 SMs, plus one CTA that quantises the rows) built for `sm_100a` with three new quantisation modes for the B200
-input formats (FP8 + per-32 UE8M0, MXFP4 + per-32 UE8M0, NVFP4 + per-16 UE4M3; `sm100_b200/fe_sm100/`). Ranks without a token
-run the frontend on one all-zero row (left unrouted). Timing from the torch profiler on GPU 0, 30 streamed replays (L2 flush,
-on-stream all-reduce, graph replay), median of the last 3; one pass per cell. **E2E** = frontend kernel start -> MegaMoE kernel
-end; **Mega** = the MegaMoE kernel inside that graph; **FE** = frontend kernel; **gap** = frontend end -> MegaMoE start (the two
-memcpy nodes plus the launch gap; 0.5 µs on ranks without a token, which have no memcpy). Correctness: relative RMSE 0.23–0.25 %
-on every rank against the pure-torch reference fed with the frontend's quantised activation (M2 / M4 / M8 / M16, all formats).
+Same method, kernels and code, symmetric buffers sized for 2048 tokens per rank; three jobs on three nodes (nsc-svg-slurm-1 jobs
+3063396 / 3063397 / 3063398, nodes gpu-3 / gpu-68 / gpu-42, 2026-11-30), median of the three; the jobs differ by at most 2–6 µs per
+cell. Above 40 expected rows per expert all three kernels pull the rows (optimisations 19 and 22), so this range runs with the
+three NVLink barriers of the pull path; at and below 40 rows the push path has none. Correctness at 512 and 2048 tokens per rank:
+W4A8 bitwise equal to GC MoE; minimum cosine similarity against the fp32 reference 0.978 (W4A8 and GC MoE), 0.954 (MXFP4),
+0.973 (NVFP4).
 
-| Kernel | Metric | M2 | M4 | M8 | M16 |
-|---|---|---:|---:|---:|---:|
-| W-MXFP4 x A-FP8 | **E2E** | **44.0** | **48.5** | **53.8** | **63.0** |
-| | Mega | 36.1 | 40.7 | 46.5 | 54.6 |
-| | FE / gap | 4.4 / 3.4 | 4.5 / 3.3 | 4.5 / 3.3 | 4.5 / 3.3 |
-| W4A4 MXFP4 | **E2E** | **40.8** | **44.8** | **51.5** | **58.9** |
-| | Mega | 32.9 | 37.0 | 43.6 | 50.5 |
-| | FE / gap | 4.5 / 3.4 | 4.6 / 3.3 | 4.5 / 3.3 | 5.2 / 3.4 |
-| W4A4 NVFP4 | **E2E** | **41.7** | **46.4** | **52.3** | **60.0** |
-| | Mega | 33.9 | 38.8 | 44.7 | 51.7 |
-| | FE / gap | 4.5 / 3.2 | 4.5 / 3.1 | 4.5 / 3.1 | 4.9 / 3.4 |
+GLM-5.3-Flash, balanced routing, 384–2048 tokens per rank:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 384 | 149.6 (−0.4%) | 131.2 (−12.6%) | 138.3 (−7.9%) | 150.2 |
+| 512 | 169.9 (−2.9%) | 151.8 (−13.3%) | 162.0 (−7.4%) | 175.0 |
+| 768 | 204.9 (−23.8%) | 188.4 (−29.9%) | 200.8 (−25.3%) | 269.0 |
+| 1024 | 274.5 (−4.5%) | 231.8 (−19.4%) | 252.0 (−12.4%) | 287.6 |
+| 1536 | 342.2 (−25.0%) | 311.4 (−31.8%) | 344.2 (−24.6%) | 456.3 |
+| 2048 | 444.5 (−12.3%) | 382.9 (−24.4%) | 417.7 (−17.6%) | 506.8 |
 
-E2E = Mega + FE + gap within 0.1 µs in every cell. The frontend costs 4.5–5 µs (H20: 2.8; the B200 build has not been tuned:
-the router streams the 2.4 MB bf16 router weight from HBM with 128 CTAs, the persisting-L2 window is on) and the forced-balanced
-memcpy nodes 3 µs, so the E2E overhead over the kernel is ~8 µs at this scale. Reproduce: `bash sm100_b200/fe_sm100/run_e2e.sh
-<fp8|mxfp4|nvfp4>` (builds the frontend extension with torch's JIT loader on first use, `TORCH_EXTENSIONS_DIR`).
+GLM-5.3-Flash, random routing, 384–2048 tokens per rank:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 384 | 151.6 (+0.9%) | 131.1 (−12.7%) | 137.3 (−8.5%) | 150.2 |
+| 512 | 168.0 (−4.0%) | 151.6 (−13.3%) | 161.9 (−7.5%) | 174.9 |
+| 768 | 229.6 (−14.7%) | 194.7 (−27.7%) | 213.1 (−20.8%) | 269.1 |
+| 1024 | 272.4 (−5.2%) | 235.6 (−18.1%) | 254.0 (−11.6%) | 287.5 |
+| 1536 | 365.7 (−20.1%) | 313.4 (−31.5%) | 344.0 (−24.8%) | 457.5 |
+| 2048 | 442.3 (−12.5%) | 376.9 (−25.4%) | 407.6 (−19.4%) | 505.5 |
+
+DeepSeek-V4.1, balanced routing, 384–2048 tokens per rank:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 384 | 176.3 (−18.3%) | 161.9 (−24.9%) | 170.1 (−21.1%) | 215.6 |
+| 512 | 188.4 (+9.0%) | 170.1 (−1.6%) | 182.3 (+5.5%) | 172.9 |
+| 768 | 227.5 (+8.5%) | 196.6 (−6.2%) | 202.9 (−3.2%) | 209.7 |
+| 1024 | 260.1 (−0.3%) | 223.3 (−14.4%) | 248.0 (−4.9%) | 260.8 |
+| 1536 | 403.6 (−19.0%) | 329.9 (−33.8%) | 374.8 (−24.8%) | 498.5 |
+| 2048 | 460.8 (−5.8%) | 381.0 (−22.1%) | 419.9 (−14.1%) | 489.0 |
+
+DeepSeek-V4.1, random routing, 384–2048 tokens per rank:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 384 | 213.2 (−1.2%) | 194.5 (−9.8%) | 204.9 (−5.0%) | 215.7 |
+| 512 | 221.3 (+7.6%) | 198.8 (−3.3%) | 217.2 (+5.7%) | 205.6 |
+| 768 | 264.2 (+14.9%) | 215.1 (−6.5%) | 225.3 (−2.1%) | 230.0 |
+| 1024 | 292.9 (+9.7%) | 243.7 (−8.7%) | 278.6 (+4.4%) | 267.0 |
+| 1536 | 405.5 (−9.1%) | 325.7 (−27.0%) | 370.8 (−16.9%) | 446.2 |
+| 2048 | 506.0 (+0.7%) | 403.3 (−19.7%) | 452.7 (−9.9%) | 502.5 |
+
+README shape, balanced routing, 384–2048 tokens per rank:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 384 | 120.9 (−10.9%) | 116.7 (−14.0%) | 118.8 (−12.4%) | 135.7 |
+| 512 | 137.4 (−15.5%) | 128.2 (−21.2%) | 131.2 (−19.3%) | 162.7 |
+| 768 | 178.3 (−18.9%) | 165.9 (−24.6%) | 174.1 (−20.8%) | 219.9 |
+| 1024 | 204.8 (−23.3%) | 190.6 (−28.6%) | 204.9 (−23.3%) | 266.9 |
+| 1536 | 303.1 (−17.9%) | 286.8 (−22.3%) | 307.4 (−16.7%) | 369.1 |
+| 2048 | 362.5 (−24.2%) | 338.1 (−29.3%) | 371.9 (−22.2%) | 478.0 |
+
+README shape, random routing, 384–2048 tokens per rank:
+| Tokens / rank | W4A8 | W4A4 MXFP4 | W4A4 NVFP4 | GC MoE |
+|---:|---:|---:|---:|---:|
+| 384 | 118.9 (−11.1%) | 116.8 (−12.7%) | 120.9 (−9.7%) | 133.8 |
+| 512 | 137.2 (−14.3%) | 127.0 (−20.7%) | 131.1 (−18.1%) | 160.1 |
+| 768 | 166.0 (−22.3%) | 154.6 (−27.6%) | 168.1 (−21.3%) | 213.6 |
+| 1024 | 200.7 (−23.3%) | 188.6 (−27.9%) | 200.8 (−23.3%) | 261.7 |
+| 1536 | 268.4 (−25.3%) | 248.0 (−31.0%) | 276.5 (−23.0%) | 359.2 |
+| 2048 | 332.0 (−28.8%) | 309.4 (−33.6%) | 344.0 (−26.2%) | 466.0 |
+
+Summary (36 points per format; faster than GC MoE by more than 2 % / within ±2 % / slower by more than 2 %):
+
+| Kernel | Faster | Within ±2 % | Slower |
+|---|---:|---:|---:|
+| W4A8 | 26 | 5 | 5 |
+| W4A4 MXFP4 | 35 | 1 | 0 |
+| W4A4 NVFP4 | 33 | 0 | 3 |
+
+W4A4 MXFP4 is faster than GC MoE or within noise at every point (up to 34 % faster); NVFP4 is slower only on DeepSeek-V4.1 at
+512–1024 tokens per rank (4–6 %); W4A8 is 8–15 % slower on DeepSeek-V4.1 at 512–1024 tokens per rank and faster or within noise
+elsewhere.
 
 ## Optimisations (env knobs, defaults on)
 
@@ -235,19 +284,6 @@ memcpy nodes 3 µs, so the E2E overhead over the kernel is ~8 µs at this scale.
 | 21 | Task ring: one scheduler warp per CTA runs the (expert, block) schedule once and publishes each task (expert, K blocks, M, N, token count, pool offset) into a 16-slot shared-memory ring; the token / weight loaders, MMA and epilogue warps read the ring instead of each running the scheduler (idle gaps between tasks per cluster 18.5 -> 11 µs at DeepSeek-V4.1, 128 tokens per rank). Off with static slots (tiny M), where the closed-form schedule of 8 is used | `DG_SM100_TASK_RING` | median 1.0–1.4 %, up to 5 % (both kernels, 1–256 tokens per rank, three-job medians) |
 | 22 | W4A4 kernels: pull dispatch above 40 expected rows per expert (the rule of 19; they pushed at every size before) | `DG_SM100_PUSH_DISPATCH` (default auto) | MXFP4 at 512 / 2048 tokens per rank 8–12 % / 18–24 % faster |
 
-Phase breakdown (`--phase-stamps`, globaltimer, GPU 0, M2 MXFP4, µs from kernel entry, 2026-09-24 state): pushes issued 4.4 |
-DONE signalled ~6-8 | DONE acquired ~9 | first math task ~9.5 | last L1 end ~16.5 | last L2 end ~20.5 | all ranks' L2 done ~26 (wait
-on the slowest rank) | combine end ~28.
-
-Single-GPU timeline (1 rank, 48 local experts, 1 token x top-8 = the M8 work per GPU, MXFP4, 2026-09-26 state, µs): pushes issued
-2.6 | DONE signalled ~9 | DONE acquired 9.5 | first math 10.9 | last L1 end 21 | last L2 end 24 | combine end ~29. The L1 phase is two
-waves: 8 experts x 20 n-blocks (BLOCK_N 128) = 160 CTA tasks on 148 SMs, so 12 SMs run two ~3.5 µs tasks back to back (the L2 phase:
-192 tasks, 44 SMs run two). Finer tasks (BLOCK_N 64, split-K) are the remaining lever for the L1/L2 phases; the tail after the last
-L2 task (arrival atomic 0.9 + sys-scope release 1.6 + acquire 0.4 + combine 0.7 µs) is close to its floor with the DONE2 design. What is left: the dispatch chain is three serial NVLink round trips (ticket, remote write completion, DONE;
-floor ~7 µs); an L1 task is bound by the per-SM L2->SMEM feed rate (~56 GB/s per SM for 196 KB of weights) and only 40 of 148
-SMs have work at M2 (split-K or BLOCK_N = 64 would spread it); the FP8-activation kernel keeps half the pipeline depth because
-its FP4 weights occupy 8-bit smem containers.
-
 Why W4A4 is not much faster than FP8 activations here: weights are FP4 in all three, activation bytes are negligible at M <= 16,
 and the 2x `mxf4` MMA rate is not on the critical path; NVFP4 additionally moves twice the scale-factor words.
 
@@ -275,30 +311,6 @@ python tests/test_mega_moe.py --num-processes 8 --num-experts 384 --hidden 3072 
   --num-max-tokens-per-rank 128 --num-correctness-tests 0 --balanced --torch-ref --bench-stream 30 \
   --act-format mxfp4 --num-tokens 1 --active-ranks 0,4          # M2 (M4: --active-ranks 0,1,4,5; M8: drop it; M16: --num-tokens 2)
 ```
-
-## Single-GPU Nsight Compute (what the kernel is bound by)
-
-NCU cannot replay the 8-rank kernel (the DONE counters wait on peers), so the profile is a 1-rank run with all 48 experts
-local and the per-GPU work of global M (M2 = 1 token x top-2, M4 = top-4, M8 = top-8, M16 = 2 tokens x top-8; balanced routing,
-each expert one row): `ncu --set full --kernel-name regex:mega_moe --launch-skip 3 --launch-count 5` (five consecutive launches per
-report, L2 flushed before each; `tests/test_mega_moe.py --ncu-profile-only --ncu-iters 8`). Reports for the FP8-activation and
-W4A4 MXFP4 kernels at all four M and NVFP4 at M8 are kept outside the repository (`megamoe_b200/ncu5/`, 15–20 MB each). NCU locks
-the clock to ~1.15 GHz and replays ~40 passes, so its durations (MXFP4 M8: 48.6–49.2 µs) are not comparable with the table; the
-same run without NCU at 1965 MHz takes 29–30 µs. The numbers below are from the MXFP4 M8 report.
-
-| Metric | Value |
-|---|---|
-| DRAM throughput / bytes read | 14 % of peak / 50.6 MB (= 8 experts x 5.9 MB of FP4 weights, read once) |
-| L2 throughput / SM throughput / issue slots busy | 14 % / 12 % / 12 % |
-| Schedulers: cycles with no eligible warp | 86 % (one instruction every 6.9 cycles per scheduler) |
-| Warp stall sampling | barrier 40 %, long scoreboard 27 %, wait 10 %, branch resolving 5 % |
-| Occupancy | 1 CTA/SM (512 threads, 128 regs/thread, 226 KB smem), 4 warps per scheduler, 1 wave |
-
-Neither memory bandwidth nor tensor-core throughput is close to saturated; the kernel is latency-bound: warp-specialised roles
-park at named barriers while the few active warps wait on TMA / mbarrier / flag round trips. That matches the phase stamps
-(a 196 KB-weight L1 task takes 3.5 µs at ~56 GB/s per SM regardless of how many SMs are idle). The levers are therefore more
-bytes per handshake (BLOCK_K 512 = two swizzle atoms for FP4), more SMs per expert at tiny M (split-K / BLOCK_N 64), and a
-shorter dispatch chain, not more MMA throughput.
 
 ## Tried and kept off
 
@@ -366,27 +378,8 @@ shorter dispatch chain, not more MMA throughput.
   (`DG_FP4_HOT_SPLIT`, removed). A variant that keeps the slot map (and the prefetch) for the first wave and only redistributes
   the second-wave slots would recover (1) but not (2); expected <= 1 µs, not pursued.
 
-## Run-to-run variance and what "GPU 0" means
-
-Repeating a cell gives a ±1.5–2 µs spread on GPU 0. GPU 0 is usually the first rank to enter the kernel, so its span includes
-the wait for the slowest rank; in runs where another rank enters first, GPU 0 reads 5–8 µs lower (e.g. MXFP4 M8 35.6 with the
-other ranks at ~60). The rank-median of the per-rank spans is the more stable kernel-time estimate (MXFP4 M2 ~34, M8 ~35–43).
-
-## In progress: half-N tiles (BLOCK_N = 64) for tiny M
-
-Implemented in `sm100_fp4_fp4_mega_moe.cuh` behind `DG_SM100_HALF_N` (default 0): 2-CTA UMMA with M = 128 (64 weight rows per CTA)
-on the "2x2" TMEM data path (tokens 0..7 in lanes 0..63, 8..15 in lanes 64..127), one epilogue warpgroup (warp w = weight rows
-32 (w % 2).. of token half w / 2), weights' SF group loaded per 128-row group and re-packed/replicated in smem for the second lane
-half, tokens' SF words written with a replica, L2 tiles of 64 BF16 columns, L1 -> L2 dependency as a count (80 output blocks do not
-fit a 64-bit mask). Expected: twice the tasks (80 SMs at M2) and twice the pipeline stages (full weight prefetch also for the FP8
-kernel once ported). Status: compiles, the kernel deadlocks at run time (1 rank and 8 ranks); the stamp-based hang probe could
-not be read back while the kernel spins, so the stuck stage is not yet known. Keep off until fixed.
-
 ## L1 K block 512 (W4A4 kernels)
 
 Per-phase K blocks: L1 uses BLOCK_K = 512 (two 128 B swizzle atoms per stage, per-atom UMMA descriptors, 4 SF word planes for MXFP4 /
-8 for NVFP4), L2 keeps 256 (1280 is not divisible by 512). 6 instead of 12 pipeline stages per L1 task: L1 task 3.5 -> 3.0 µs (M2),
-3.7 -> 3.15 µs (M8). On the GPU 0 kernel span this is within the run-to-run spread. Half-N (BLOCK_N = 64) was also brought to run
-(the hang was the weights-SF TMA box: 64 rows vs the 128-row UTCCP group the kernel expects) but its L1 task did not get faster
-(4.3–4.9 µs for half the bytes) and its numerics are still wrong, so it stays off: the per-stage pipeline overhead, not bytes or
-SM count, bounds an L1 task at this size.
+8 for NVFP4), L2 keeps 256 (1280 is not divisible by 512). Half-N (BLOCK_N = 64, `DG_SM100_HALF_N`) stays off: its numerics are
+not correct.
