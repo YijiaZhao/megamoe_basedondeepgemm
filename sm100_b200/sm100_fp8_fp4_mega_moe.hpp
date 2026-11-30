@@ -192,11 +192,15 @@ static void sm100_fp8_fp4_mega_moe(
                                                            config.sf_block_n, kGranK,
                                                            num_experts_per_rank, 0);
 
-    // Counter-based synchronisation knobs (see the kernel): DG_SM100_PUSH_DISPATCH (default 1),
-    // DG_SM100_NO_CLEAN_BARRIER (default 1, needs push), DG_SM100_PHASE_STAMPS_PTR (32 x u64 device address)
+    // Counter-based synchronisation knobs (see the kernel): DG_SM100_PUSH_DISPATCH (default auto: push while an expert expects
+    // at most 40 rows; above that the pull dispatch, whose per-block arrival counts let L1 start before the whole dispatch is
+    // done, is faster: 5-15% at 43-85 rows per expert), DG_SM100_NO_CLEAN_BARRIER (default 1, needs push),
+    // DG_SM100_PHASE_STAMPS_PTR (32 x u64 device address)
     const int num_pool_parity_slots = get_env<int>("DG_SM100_NO_CLEAN_BARRIER", 1) != 0 ? 2 : 1;
     const int push_blocks_per_expert = (config.num_max_pool_tokens / config.block_m) / (num_experts_per_rank * num_pool_parity_slots);
-    bool push_dispatch = get_env<int>("DG_SM100_PUSH_DISPATCH", 1) != 0;
+    const float num_expected_rows_per_expert = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
+    const int push_env = get_env<int>("DG_SM100_PUSH_DISPATCH", -1);
+    bool push_dispatch = push_env < 0 ? num_expected_rows_per_expert <= 40 : push_env != 0;
     if (push_dispatch and num_tokens * num_ranks > push_blocks_per_expert * config.block_m) {
         if (get_env<int>("DG_JIT_DEBUG"))
             printf("SM100 push dispatch disabled: %d x %d rows exceed the %d-row pool stride\n",

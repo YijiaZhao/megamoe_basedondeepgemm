@@ -11,9 +11,9 @@ GPU 0, median of the last 3 of 30 streamed replays, µs at global M = 2 / 4 / 8 
 
 | Platform | Kernel | M2 | M4 | M8 | M16 |
 |---|---|---:|---:|---:|---:|
-| 8x B200 (1965 MHz) | W4A4 MXFP4, `sm100_b200/` | 33.4 | 37.4 | 43.4 | 50.1 |
-| 8x B200 (1965 MHz) | W4A4 NVFP4, `sm100_b200/` | 32.4 | 38.3 | 43.6 | 50.3 |
-| 8x B200 (1965 MHz) | W-MXFP4 x A-FP8, `sm100_b200/` | 31.9 | 36.1 | 40.4 | 47.2 |
+| 8x B200 (1965 MHz) | W4A4 MXFP4, `sm100_b200/` | 33.6 | 36.9 | 42.3 | 46.8 |
+| 8x B200 (1965 MHz) | W4A4 NVFP4, `sm100_b200/` | 34.6 | 37.3 | 43.2 | 47.1 |
+| 8x B200 (1965 MHz) | W-MXFP4 x A-FP8, `sm100_b200/` | 34.5 | 34.9 | 42.2 | 49.1 |
 | 8x H20-3e (1830 MHz) | MXFP4 fused | 38.8 | 47.4 | 56.7 | 76.2 |
 | 8x H20-3e (1830 MHz) | QoQ (W4A8-int) fused | 37.1 | 45.2 | 54.0 | 72.6 |
 | 8x RTX 6000D (PCIe P2P) | W4A8 (MXFP4 x MXFP8), `sm120_6000d/` | 49.4 | 62.0 | 78.9 | 116.7 |
@@ -335,7 +335,7 @@ Per-platform result documents (one table + measurement method + reproduce each):
 | Platform | Kernels | Mega-only, forced-balanced, GPU 0, µs at global M = 2 / 4 / 8 / 16 | Document |
 |---|---|---|---|
 | 8x H20-3e (SM90, 1830 MHz) | MXFP4 / QoQ fused (this repo) | 38.8 / 47.4 / 56.7 / 76.2 (MXFP4), 37.1 / 45.2 / 54.0 / 72.6 (QoQ) | [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.md) |
-| 8x B200 (SM100, 1965 MHz) | W-MXFP4xA-FP8 (optimised upstream kernel) / W4A4 MXFP4 / W4A4 NVFP4 (new kernels) (`sm100_b200/`, on AichenF DeepGEMM `megamoe_nvfp4_dev`) | 31.9 / 36.1 / 40.4 / 47.2 (FP8 act), 33.4 / 37.4 / 43.4 / 50.1 (MXFP4), 32.4 / 38.3 / 43.6 / 50.3 (NVFP4) | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
+| 8x B200 (SM100, 1965 MHz) | W-MXFP4xA-FP8 (optimised upstream kernel) / W4A4 MXFP4 / W4A4 NVFP4 (new kernels) (`sm100_b200/`, on AichenF DeepGEMM `megamoe_nvfp4_dev`) | 34.5 / 34.9 / 42.2 / 49.1 (FP8 act), 33.6 / 36.9 / 42.3 / 46.8 (MXFP4), 34.6 / 37.3 / 43.2 / 47.1 (NVFP4) | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
 | 8x B200 (SM100, 1965 MHz) | Upstream baseline: [deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) main `78b6900` W-MXFP4xA-FP8 `fp8xfp4` MegaMoE, kernel unmodified | 47.2 / 50.5 / 53.2 / 61.2 | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
 | 8x B200 (SM100, 1965 MHz) | **E2E** (frontend kernel + forced-balanced memcpy + MegaMoE, one CUDA graph): W-MXFP4xA-FP8 / W4A4 MXFP4 / W4A4 NVFP4 | 44.0 / 48.5 / 53.8 / 63.0 (FP8 act), 40.8 / 44.8 / 51.5 / 58.9 (MXFP4), 41.7 / 46.4 / 52.3 / 60.0 (NVFP4) | [docs/B200_MEGAMOE_RESULTS.md](docs/B200_MEGAMOE_RESULTS.md) |
 | 8x H20-3e (SM90, 1830 MHz) | **E2E** (same graph, padding rows unrouted): MXFP4 / QoQ fused | 44.6 / 54.0 / 62.2 / 80.9 (MXFP4), 44.8 / 54.2 / 60.4 / 80.6 (QoQ) | [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.md) |

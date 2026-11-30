@@ -64,15 +64,17 @@ static std::tuple<int, int, int, int> get_block_config_for_mega_moe(
     const int& num_tokens) {
     const auto& [cluster_size, block_m, store_block_m, num_epilogue_warpgroups] = [&]() -> std::tuple<int, int, int, int> {
         float num_expected_tokens_per_expert = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
-        if (num_expected_tokens_per_expert <= 8.5) {
+        if (num_expected_tokens_per_expert <= 10) {
             // Really small token-per-expert (e.g. RL long-tail rollout), use the smallest block_m
             return {2, 16, 8, 2};
-        } else if (num_expected_tokens_per_expert <= 16.5) {
-            // Small batch size, small EP, decoding, e.g. 6/384 experts, EP8, bsz 128
+        } else if (num_expected_tokens_per_expert <= 24) {
+            // Small batch size, small EP, decoding, e.g. 6/384 experts, EP8, bsz 128; also 8/384 experts, EP8, bsz 128
+            // (BLOCK_M 64 there keeps 4 stages and one epilogue warpgroup; 32 is 6 us faster even with split experts)
             return {2, 32, 16, 2};
-        } else if (num_expected_tokens_per_expert <= 32.5) {
-            // Medium batch size, small EP, decoding, e.g. 6/384 experts, EP8, bsz 256
-            return {2, 64, 32, 1};
+        } else if (num_expected_tokens_per_expert <= 48) {
+            // Medium batch size, small EP, decoding, e.g. 6/384 experts, EP8, bsz 256-384 (two epilogue warpgroups: 3-8 us
+            // faster than one at 32-48 rows per expert)
+            return {2, 64, 16, 2};
         } else if (num_expected_tokens_per_expert <= 64.5) {
             // Large batch size, small EP, decoding, e.g. 6/384 experts, EP8, bsz 512
             return {2, 96, 16, 2};

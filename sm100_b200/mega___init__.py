@@ -120,15 +120,17 @@ def transform_weights_for_mega_moe(
 
 def relayout_weights_k128_for_mega_moe(
     l1_weights: Tuple[torch.Tensor, torch.Tensor],
-    l2_weights: Tuple[torch.Tensor, torch.Tensor]
+    l2_weights: Tuple[torch.Tensor, torch.Tensor],
+    atom_bytes: int = 64
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
-    """Reorder transformed FP4 weight bytes `[E, N, K / 2]` into the K128 layout `[E, K / 128, N, 64]` (same tensor shape,
-    gc-moe layout), as `fp8_fp4_mega_moe` on SM100 expects (apply after `transform_weights_for_mega_moe`); scale factors
-    are unchanged."""
+    """Reorder transformed FP4 weight bytes `[E, N, K / 2]` into the K-atom layout `[E, K / (2 * atom_bytes), N, atom_bytes]`
+    (same tensor shape, gc-moe layout), so that one TMA box of a weight tile is contiguous in global memory. Apply after
+    `transform_weights_for_mega_moe`; scale factors are unchanged. On SM100, `fp8_fp4_mega_moe` expects `atom_bytes=64`
+    (K128) and `fp4_fp4_mega_moe` expects `atom_bytes=128` (K256)."""
     def k128(w: torch.Tensor) -> torch.Tensor:
         e, n, kb = w.shape
-        assert kb % 64 == 0
-        return w.view(e, n, kb // 64, 64).permute(0, 2, 1, 3).contiguous().view(e, n, kb)
+        assert kb % atom_bytes == 0
+        return w.view(e, n, kb // atom_bytes, atom_bytes).permute(0, 2, 1, 3).contiguous().view(e, n, kb)
     return (k128(l1_weights[0]), l1_weights[1]), (k128(l2_weights[0]), l2_weights[1])
 
 

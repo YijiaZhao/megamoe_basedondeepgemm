@@ -169,10 +169,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         global q_l1_weights, q_l2_weights
         q_l1_weights, q_l2_weights = (l1_weights[0], raw_sf_list[0]), (l2_weights[0], raw_sf_list[1])
         transformed_l1_weights, transformed_l2_weights = deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights)
-        if act_format == 'fp8':
-            # The SM100 FP8 x FP4 kernel reads K128-laid-out weight bytes
-            from deep_gemm.mega import relayout_weights_k128_for_mega_moe
-            transformed_l1_weights, transformed_l2_weights = relayout_weights_k128_for_mega_moe(transformed_l1_weights, transformed_l2_weights)
+        # The SM100 kernels read K-atom-laid-out weight bytes (FP8 x FP4: K128, FP4 x FP4: K256)
+        from deep_gemm.mega import relayout_weights_k128_for_mega_moe
+        transformed_l1_weights, transformed_l2_weights = relayout_weights_k128_for_mega_moe(
+            transformed_l1_weights, transformed_l2_weights, atom_bytes=64 if act_format == 'fp8' else 128)
 
     # Run fused mega MoE
     # NOTES: copy x into buffer before each call because debug mode zeros the entire buffer
