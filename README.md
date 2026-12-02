@@ -364,7 +364,7 @@ Method and correctness: [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.m
 
 SM120 (8x RTX 6000D, PCIe P2P, no NVLink; host: [SM120 test host](#sm120-test-host-8x-rtx-6000d)): `fp4_mega_moe_sm120`,
 one EP kernel for W4A8 (MXFP4 weights x MXFP8 activations) and W4A4 MXFP4 / NVFP4, over PCIe P2P or, for peers on
-another host, the NIC (NCCL GIN), up to 16 ranks. **Use it for decode-size batches: fewer than 256 tokens per rank and
+another host, the NIC (NCCL GIN), up to 32 ranks (across hosts with NCCL 2.32.3 or later: [NCCL version](docs/SM120_MEGAMOE_RESULTS.md#nccl-version)). **Use it for decode-size batches: fewer than 256 tokens per rank and
 at most 128 tokens per local expert**; above that, use a grouped-GEMM MoE. This README's shape, EP8, cold L2
 (256 MB written before each replay), W4A8: 49.4 / 62.0 / 78.9 / 116.7 µs at M2 / 4 / 8 / 16; all formats, method and
 correctness: [docs/SM120_MEGAMOE_RESULTS.md](docs/SM120_MEGAMOE_RESULTS.md); environment variables: [sm120_6000d/ENV.md](sm120_6000d/ENV.md).

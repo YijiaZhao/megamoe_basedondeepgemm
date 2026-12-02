@@ -35,7 +35,7 @@ the same setup plus `NCCL_IB_TC=96`; the QoS rows below checked on both (`mlnx_q
 |---|---|
 | Hosts | 10.6.142.3 (R6KD-CX8aaS-GPU-03) and 10.6.142.1 (R6KD-CX8aaS-GPU-01), same model, 8 x RTX 6000D each |
 | Driver / kernel | 580.95.05; `amd_iommu=off` on the kernel command line; `nvidia_peermem` loaded (`gdrdrv` only on .3, not needed) |
-| Container | `toklin/vllm-sm120:e10ecb6bd-p3`, NCCL 2.30.7+cuda13.3 (the `nvidia-nccl-cu13` wheel) |
+| Container | `toklin/vllm-sm120:e10ecb6bd-p3`, NCCL 2.30.7+cuda13.3 (the `nvidia-nccl-cu13` wheel); the SM120 results' EP8 (.6), EP16 and EP32 tables use `rhrh1234/glm53-dynamo:pd-cu130-rdma-flexible-20261114` with NCCL 2.32.3 preloaded ([NCCL version](../docs/SM120_MEGAMOE_RESULTS.md#nccl-version)) |
 | `docker run` flags the NIC path needs | `--network host --ipc host --device /dev/infiniband --ulimit memlock=-1 --cap-add IPC_LOCK --gpus all -u root` (root: the image's user cannot write the build dir) |
 | Bootstrap network | `bond0` (`mlx5_bond_0`, 200 Gb/s, 10.6.142.x/24): `NCCL_SOCKET_IFNAME=bond0`, also torchrun's master address |
 | Data NICs | 4 x ConnectX-8, both ports of each up: 8 x 400 Gb/s RoCE. Each port is its own /31 link to the fabric (172.16.{0,32,64,96,128,160,192,224}.x; .1 ends in .1, .3 in .5), with a 172.16.0.0/13 route through every port: every port of one host reaches every port of the other (ping-checked port by port) |

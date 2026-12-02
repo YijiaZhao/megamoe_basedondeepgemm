@@ -8,7 +8,7 @@ kernel 是本仓库的 `fp4_mega_moe_sm120`，用新格式 `w4a8_rm`（MXFP4 权
 
 | `kernel/` 下的文件 | 相对仓库同名文件的改动 |
 |---|---|
-| `deep_gemm/include/deep_gemm/impls/sm120_fp4_mega_moe.cu` | 编译开关 `SM120_FP4_RM`（只给 `w4a8_rm`）：`item_gemm_rm` 读行主序权重（每 lane 读 16 字节，quad 内 4×4 转置成 `mma_w4a8` 的寄存器排布），L2 预取按行主序地址；`w13_up_first`：W13 是 up 行在前（FlashInfer 的顺序）。其他格式的代码不变；路由计数按 epoch 奇偶双缓冲（与仓库主 kernel 相同）。`w4a8_rm` 的 item：8-token item 每个 warp 自己读激活值，K 循环里没有 CTA 同步（`item_gemm_rm_direct`）；16 / 32-token item 的激活值按 K 分段用 `cp.async` 暂存到共享内存（item 的 8 个 warp 共用，只读一次，提前一段预取），item 里没有 token 的 8-token 子块跳过；item 宽度见“tile 宽度”一节。可选的 kernel 内路由（`Route`）：传入 gate logits 时，CTA b 用一个 warp 算 token b 的路由（sqrtsoftplus、偏置 / 图像 token 的 `bias_vl`、top-k、归一化、缩放、EPLB 选副本 `t % n`，与 SGLang `moe_fused_gate` 的专家选择一致），写进 topk 缓冲区后其余 CTA 再开始分发 |
+| `deep_gemm/include/deep_gemm/impls/sm120_fp4_mega_moe.cu` | 编译开关 `SM120_FP4_RM`（只给 `w4a8_rm`）：`item_gemm_rm` 读行主序权重（每 lane 读 16 字节，quad 内 4×4 转置成 `mma_w4a8` 的寄存器排布），L2 预取按行主序地址；`w13_up_first`：W13 是 up 行在前（FlashInfer 的顺序）。其他格式的代码不变；路由计数按 epoch 奇偶双缓冲（与仓库主 kernel 相同）。`w4a8_rm` 的 item：8-token item 每个 warp 自己读激活值，K 循环里没有 CTA 同步（`item_gemm_rm_direct`）；16 / 32-token item 走 `item_gemm_rm_ring`：激活值按 K 段经 3 级 mbarrier 环形缓冲进共享内存（每个 warp 搬自己那几行，只等自己要用的那一级，K 循环里没有 CTA 同步），权重每次读 4 行 × 128 字节（8 行 × 64 字节的读法在 6000D 上比显存带宽低约 10%），经每个 warp 的一小块共享内存换成 `mma_w4a8` 的寄存器排布；item 里没有 token 的 8-token 子块跳过；`w4a8_rm` 构建的路由计数表用 16 位，省出共享内存给环形缓冲。item 宽度见“tile 宽度”一节。可选的 kernel 内路由（`Route`）：传入 gate logits 时，CTA b 用一个 warp 算 token b 的路由（sqrtsoftplus、偏置 / 图像 token 的 `bias_vl`、top-k、归一化、缩放、EPLB 选副本 `t % n`，与 SGLang `moe_fused_gate` 的专家选择一致），写进 topk 缓冲区后其余 CTA 再开始分发 |
 | `deep_gemm/mega/sm120_fp4.py` | `fp4_mega_moe_sm120` 的 `router_logits` 等关键字参数（kernel 内路由）；`FORMATS` 加 `w4a8_rm`；权重转换对 `w4a8_rm` 只重排 scale、权重原样返回；`w13_up_first` 参数；缓冲区参数 `slot`：扩展的状态是静态的，一个进程里每多一种 MoE 形状就占一个 slot，各加载一份扩展（`_s1` 后缀），主模型用 slot 0、DSPARK draft 模型用 slot 1 |
 | `deep_gemm/include/deep_gemm/impls/sm120_fp4_mega_moe_gin.cu`、`deep_gemm/mega/sm120_fp4_transport.py` | 无改动（`sm120_fp4.py` 按相对路径找它们，一起拷过来）|
 | `deep_gemm/mega/sm120_fp4_relayout.py`（新）、`tests/test_relayout.py` | `PACKED=1`（默认关，未做端到端测试）用：FlashInfer 行主序权重与 kernel 的 packed `w4a8` 布局互转 |
@@ -29,7 +29,7 @@ kernel 是本仓库的 `fp4_mega_moe_sm120`，用新格式 `w4a8_rm`（MXFP4 权
 | 端口 | 30041 空闲（`PORT=` 可改）|
 | 网卡（仅 `TRANSPORT=lsa_where_reachable`）| 8 个 mlx5 数据口 Up，主机加载 `nvidia_peermem`，见“网卡”一节 |
 
-不需要编译 SGLang、不需要装 Python 包：镜像里已有 SGLang 0.5.22、FlashInfer、NCCL 2.30（带 Device API）和 nvcc。
+不需要编译 SGLang、不需要装 Python 包：镜像里已有 SGLang 0.5.22、FlashInfer、NCCL 2.30（带 Device API）和 nvcc。多机（kernel 走网卡）要换成 NCCL 2.32.3 或更新：2.30.7 每张卡只开一条 GIN 连接、只用一块网卡，跨机明显慢（[NCCL version](../../docs/SM120_MEGAMOE_RESULTS.md#nccl-version)）。
 
 ## 一步步跑
 
@@ -88,6 +88,24 @@ DP=16 OTHER_HOSTS=10.6.142.1 CLIENT_DIR=/path/nvidia_decode_client_20261111 DATA
 - `launch.sh` 用 `NNODES=4` 起 EP32。本目录没有 EP32 的 EPLB 放置文件，`EPLB=1` 时要给 `EPLB_MAP=<文件> REDUNDANT=<副本数>`
   （放置与负载和卡数有关，要在同样的卡数上重新统计）。
 - 仓库自带的测试直接可用：`torchrun --nnodes 4 --nproc-per-node 8 ... kernel/tests/test_mega_moe_sm120_fp4.py verify w4a8_rm all_gin`。
+- 实测：四台 HLJ 6000D（GPU043–046，每台 8 卡），镜像 `rhrh1234/glm53-dynamo:pd-cu130-rdma-flexible-20261114` 预加载 NCCL 2.32.3，
+  `NCCL_IB_TC=160`，`lsa_where_reachable`，GPU 用 `nvidia-smi -lgc 2430,2430` 锁频（实际停在 2302–2362 MHz）。DeepSeek-V4.1-Flash
+  加与 rank 数相同的冗余专家（`SHAPE=dsv41_eplb8 / 16 / 32`），冷 L2，自动 tile，最慢 rank 的时间（µs）。`w4a8_rm` 用
+  `kernel/tests/test_mega_moe_sm120_fp4.py bench`，主 kernel（仓库 `deep_gemm`，packed `w4a8`）用仓库的 `tests/test_mega_moe_sm120_fp4.py bench`，
+  两个测试的均衡路由写法不同（本目录的按 `(g + 7s) % 本地专家数` 选专家），不是同一份路由。`verify w4a8_rm dsv41_eplb32` /
+  `dsv41_eplb16` 的 max rel_l2 1.72e-3 / 1.73e-3。跨机要用 NCCL 2.32.3 或更新（[NCCL version](../../docs/SM120_MEGAMOE_RESULTS.md#nccl-version)）。
+
+| 每 rank token | EP8 `w4a8_rm` | EP8 主 kernel | EP16 `w4a8_rm` | EP16 主 kernel | EP32 `w4a8_rm` | EP32 主 kernel |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 176.2 | 169.2 | 193.6 | 193.6 | 200.2 | 198.1 |
+| 2 | 249.1 | 244.1 | 272.5 | 261.8 | 243.8 | 274.9 |
+| 4 | 422.4 | 412.5 | 437.4 | 424.1 | 284.9 | 296.5 |
+| 8 | 764.2 | 757.4 | 454.3 | 440.5 | 304.1 | 293.0 |
+| 16 | 787.5 | 783.5 | 461.7 | 448.0 | 310.1 | 304.8 |
+| 32 | 796.3 | 794.0 | 468.9 | 460.4 | 331.0 | 334.2 |
+| 64 | 819.3 | 802.2 | 504.0 | 503.7 | 381.6 | 395.7 |
+| 96 | 859.9 | 841.4 | 532.8 | 539.6 | 452.4 | 455.9 |
+| 128 | 913.9 | 891.4 | 572.2 | 566.4 | 508.9 | 514.0 |
 
 ## SGLang 版本
 
@@ -180,23 +198,23 @@ MODEL_DIR=/raid/models TRANSPORT=lsa_where_reachable EPLB=1 DENSE_OPT=0 bash lau
 
 kernel 每次调用给所有专家用同一个宽度：8、16 或 32 个 token 共用一份读进寄存器的权重。宽的读一遍权重喂更多 token，窄的不做空 token 的计算、可分的活更多。
 
-宽度按每专家平均 token 数 e = 本 rank token 数 × top-k / 本地专家数选（`sm120_fp4_mega_moe.cu` 的 `run()`，所有格式相同）：e < 2 用 8，2 ≤ e < 8 用 16，e ≥ 8 用 32。8-token item 走不同步的直读路径；W4A8 的 16 / 32-token item（`w4a8_rm` 和 packed `w4a8`）激活值暂存到共享内存，跳过空的 8-token 子块。
+宽度按每专家平均 token 数 e = 本 rank token 数 × top-k / 本地专家数选（`sm120_fp4_mega_moe.cu` 的 `run()`，所有格式相同）：e < 2 用 8，2 ≤ e < 8 用 16，e ≥ 8 用 32。8-token item 走不同步的直读路径；W4A8 的 16 / 32-token item 激活值进共享内存（`w4a8_rm`：环形缓冲；packed `w4a8`：双缓冲暂存），跳过空的 8-token 子块。
 
-**这组阈值是在 DeepSeek-V4.1 的真实路由上离线测出来的**（见下表）。真实路由会把很多 token 堆到少数专家上，宽 tile 比均衡路由下更早划算（均衡路由下 e ≥ 8 时 16 比 32 快 1–3%）。偏斜程度随模型、负载、卡数、传输方式变，别的部署要按本节最后的方法在自己的数据上重测，改 `run()` 里那一行。
+**这组阈值是在 DeepSeek-V4.1 的真实路由上离线测出来的**（见下表）。真实路由会把很多 token 堆到少数专家上，宽 tile 比均衡路由下更早划算。偏斜程度随模型、负载、卡数、传输方式变，别的部署要按本节最后的方法在自己的数据上重测，改 `run()` 里那一行。
 
-例子：DeepSeek-V4.1-Flash 本仓库测试的真实路由（SGLang verify 的 top-6 记录，EP8，6000D，不开 EPLB，冷 L2），kernel 单层时间（最慢 rank 的均值，µs），粗体为最快；.20 全 P2P / .6 `lsa_where_reachable`：
+例子：DeepSeek-V4.1-Flash 本仓库测试的真实路由（SGLang verify 的 top-6 记录，EP8，6000D，不开 EPLB，冷 L2，`kernel/tests/bench_real_routing.py`），kernel 单层时间（最慢 rank 的均值，µs），粗体为最快；.20 全 P2P / .6 `lsa_where_reachable`；镜像 `rhrh1234/glm53-dynamo:pd-cu130-rdma-flexible-20261114`（.6 预加载 NCCL 2.32.3），GPU 用 `nvidia-smi -lgc 2430,2430` 锁频（实际 2302–2362 MHz）：
 
 | 每 rank token（e）| `w4a8_rm` .20：8 / 16 / 32 | `w4a8_rm` .6：8 / 16 / 32 | packed `w4a8` .20：8 / 16 / 32 | packed `w4a8` .6：8 / 16 / 32 |
 |---|---|---|---|---|
-| 1（0.125）| **159** / 167 / 180 | **210** / 217 / 226 | **155** / 160 / 171 | **204** / 209 / 222 |
-| 4（0.5）| **257** / 263 / 275 | **305** / 310 / 321 | **251** / 254 / 263 | **295** / 301 / 312 |
-| 8（1）| **322** / 328 / 340 | **370** / 374 / 386 | **317** / 317 / 327 | **359** / 362 / 374 |
-| 16（2）| 432 / **429** / 440 | 482 / **478** / 488 | 423 / **417** / 426 | 468 / **463** / 474 |
-| 32（4）| 568 / **542** / 552 | 626 / **596** / 597 | 553 / **527** / 531 | 604 / **577** / 580 |
-| 64（8）| 765 / **676** / **676** | 824 / 754 / **727** | 737 / 658 / **642** | 788 / 718 / **698** |
-| 96（12）| 922 / 799 / **792** | 999 / 888 / **833** | 892 / 776 / **744** | 947 / 828 / **794** |
+| 1（0.125）| **161** / 165 / 169 | **211** / 214 / 217 | 163 / **160** / 173 | 249 / **216** / 227 |
+| 4（0.5）| **256** / 258 / 263 | **304** / 307 / 312 | 258 / **254** / 264 | 347 / **307** / 317 |
+| 8（1）| **323** / 323 / 328 | 370 / **370** / 376 | 323 / **317** / 327 | 413 / **369** / 379 |
+| 16（2）| 435 / **423** / 429 | 482 / **471** / 476 | 430 / **416** / 426 | 532 / **469** / 479 |
+| 32（4）| 574 / 535 / **534** | 626 / 585 / **581** | 566 / **527** / 532 | 685 / **583** / 583 |
+| 64（8）| 778 / 668 / **644** | 834 / 732 / **694** | 761 / 658 / **644** | 918 / 730 / **699** |
+| 96（12）| 946 / 787 / **745** | 1021 / 859 / **791** | 936 / 773 / **747** | 1136 / 857 / **802** |
 
-两种格式、两台机器的切换点相同（e = 每 rank token × 6 / 48）：e ≤ 1 用 8，e = 2–4 用 16，e ≥ 8 用 32，即上面的阈值。
+`w4a8_rm` 两台机器的切换点相同（e = 每 rank token × 6 / 48）：e ≤ 1 用 8，e = 2–4 用 16，e ≥ 8 用 32，即上面的阈值（32 token、e = 4 时 16 与 32 相差不到 1%）。packed `w4a8` 在 e ≤ 1 时 16 比 8 快（.20 1–2%，.6 11–13%）；本目录部署用 `w4a8_rm`，阈值按它定。
 
 自己调：在要部署的负载上记录每次 MoE 调用的 top-k 专家号（每个 rank 一个 `rank<r>.pt`：`[(step, 每 rank 行数, ids [行数, top-k] 逻辑专家号), ...]`，再加一个 `{'physical_to_logical_map'}` 放置文件，不开 EPLB 时为恒等），然后逐个宽度测：
 

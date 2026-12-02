@@ -113,7 +113,9 @@ SHAPES = {  # hidden, intermediate, experts, top-k
     'readme': (3072, 1280, 384, 8),  # the README's validated shape (48 local experts at EP8)
     'wide': (5120, 256, 128, 6),
     'dsv41': (5120, 2304, 384, 6),  # DeepSeek-V4.1-Flash routed experts
+    'dsv41_eplb8': (5120, 2304, 392, 6),  # DeepSeek-V4.1-Flash with 8 redundant experts (EPLB)
     'dsv41_eplb16': (5120, 2304, 400, 6),  # DeepSeek-V4.1-Flash with 16 redundant experts (EPLB)
+    'dsv41_eplb32': (5120, 2304, 416, 6),  # DeepSeek-V4.1-Flash with 32 redundant experts (EPLB, the '_w32' build)
     'dsv4flash': (4096, 2048, 256, 6),  # DeepSeek-V4-Flash routed experts
     'glm53flash': (4096, 2048, 256, 8),  # GLM-5.3-Flash routed experts
 }

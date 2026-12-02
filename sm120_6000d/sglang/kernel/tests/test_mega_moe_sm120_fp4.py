@@ -116,7 +116,9 @@ SHAPES = {  # hidden, intermediate, experts, top-k
     'wide': (5120, 256, 128, 6),
     'dsv41': (5120, 2304, 384, 6),  # DeepSeek-V4.1-Flash routed experts (bench: SHAPE=dsv41)
     'dsv41_draft': (5120, 2304, 128, 3),  # its DSPARK draft model's MoE
+    'dsv41_eplb8': (5120, 2304, 392, 6),  # DeepSeek-V4.1-Flash with 8 redundant experts (EPLB)
     'dsv41_eplb16': (5120, 2304, 400, 6),  # DeepSeek-V4.1-Flash with 16 redundant experts (EPLB)
+    'dsv41_eplb32': (5120, 2304, 416, 6),  # DeepSeek-V4.1-Flash with 32 redundant experts (EPLB, the '_w32' build)
 }
 
 

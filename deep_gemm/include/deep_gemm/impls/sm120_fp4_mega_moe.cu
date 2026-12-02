@@ -85,8 +85,13 @@ constexpr int kTile = 8;                                // tokens per MMA (N); a
 constexpr int kMaxNt = 8;
 constexpr size_t kPf0Bytes = size_t(64) << 20;          // t=0 L2 prefetch budget over the locally known experts
 constexpr int kUnroll = 4;
-constexpr int kMaxWorld = 16;
-constexpr int kMaxEl = 256;
+// group size: the default build takes up to 16 ranks; deep_gemm/mega/sm120_fp4.py builds groups of 17 to 32 ranks with
+// -DSM120_FP4_MAX_WORLD=32 (the '_w32' build, EP32: 4 hosts x 8 GPUs)
+#ifndef SM120_FP4_MAX_WORLD
+#define SM120_FP4_MAX_WORLD 16
+#endif
+constexpr int kMaxWorld = SM120_FP4_MAX_WORLD;
+constexpr int kMaxEl = 4096 / kMaxWorld;  // local experts: 256 (128 in the 32-rank build), Map::cnt keeps its size
 constexpr uint64_t kSpinNs = 30000000000ull;
 
 constexpr int kErrDispatchWait = 1, kErrL1Wait = 2, kErrCombineWait = 3, kErrRouteWait = 4;
@@ -1621,12 +1626,15 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
         if (kA8) {
             // W4A8: an empirical default, not the optimum (as W4A4 below; docs/SM120_MEGAMOE_RESULTS.md). At EP8
             // the I >= 2048 shapes take W4A4's widths, the I 1280 shape 64 from e 48 (32 is not faster than 16
-            // there); at EP16 16-token items hold out longer than W4A4's (the FP8 rows are twice the bytes per token)
+            // there). Beyond 8 ranks 16-token items hold out to e 48 (the FP8 rows are twice the bytes per token),
+            // except for experts of H >= 5120 (DeepSeek-V4.1-Flash, 17.7 MB each), whose second pass of the weights
+            // costs more than the wider item from e 16: 32-token items there (EP16 / EP32, CX8 and HLJ hosts: 9-13 %
+            // faster at e 18-32; H 4096 shapes 1-3 % slower with them at e 16-32)
             if (a.W <= 8) {
                 if (a.I >= 2048) nt = e <= 8.f ? 1 : e < 16.f ? 2 : e < 32.f ? 4 : 8;
                 else nt = e < 16.f ? 1 : e < 48.f ? 2 : 8;
             } else {
-                if (a.I >= 2048) nt = e <= 12.f ? 1 : e < 48.f ? 2 : 8;
+                if (a.I >= 2048) nt = e <= 12.f ? 1 : e < 16.f ? 2 : e < 48.f ? (a.H >= 5120 ? 4 : 2) : 8;
                 else nt = e < 32.f ? 1 : e < 96.f ? 2 : 8;
             }
         } else {

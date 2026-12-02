@@ -18,8 +18,8 @@
  * Scales [blocks][K/kSfWordK][16 rows] u32, byte s = scale of the s-th K group of the word (4 groups per word).
  * SM120_FP4_RM = 1 (W4A8 only): the weights stay in the checkpoint's row-major layout ([rows][K/2] bytes, W13 gate
  * rows then up rows, the layout FlashInfer's SM120 CUTLASS MoE uses), so a layer can share them with that backend;
- * the item GEMM loads 16 contiguous bytes of a row per lane and K128 and transposes them across the quad
- * (item_gemm_rm). The scales keep the layout above.
+ * the item GEMM reads rows of it and brings the bytes to the MMA layout in registers / shared memory
+ * (item_gemm_rm_direct, item_gemm_rm_ring). The scales keep the layout above.
  * Every spin wait times out after kSpinNs and reports through the error word instead of hanging the GPU.
  *
  * NIC transport (SM120_FP4_GIN=1, NCCL Device API): the buffer is one NCCL symmetric window (the same layout on every
@@ -409,9 +409,21 @@ __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commi
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
 
-// activation staging of item_gemm_rm: per K step (kUnroll K64 chunks) a token's kStageB value bytes, rows kStageRow
+// activation staging of item_gemm_pk: per K step (kUnroll K64 chunks) a token's kStageB value bytes, rows kStageRow
 // apart (the pad spreads the 8 token rows a warp reads at once over the banks), and its kStageW scale words
 constexpr int kStageB = kUnroll * 64, kStageRow = kStageB + 32, kStageW = kUnroll / 2;
+// item_gemm_rm_ring: weight loads per K step (4 rows x 128 B each), the per-warp exchange row (kWxRow words: the 4 rows
+// a load writes start 8 banks apart), the activation ring's stages and stage row stride
+constexpr int kRmLoads = 4, kWxRow = 40, kRmS = 3, kRmXPad = kStageB + 16;
+static_assert(kUnroll == 4, "item_gemm_rm_ring: a K step is 128 B of a weight row");
+__device__ __forceinline__ uint32_t rm_sm_u32(const void *p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+__device__ __forceinline__ void rm_mbar_wait(uint32_t bar, uint32_t parity) {
+    uint32_t ok;
+    do {
+        asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}"
+                     : "=r"(ok) : "r"(bar), "r"(parity) : "memory");
+    } while (!ok);
+}
 
 // 4x4 word transpose across the lanes of a quad: v[q] of lane c becomes v[c] of lane q
 __device__ __forceinline__ void quad_transpose(uint32_t (&v)[4], int c) {
@@ -430,7 +442,7 @@ __device__ __forceinline__ void quad_transpose(uint32_t (&v)[4], int c) {
     }
 }
 
-// item_gemm_rm for single-N8 items (NT 1): no staging and no CTA barrier per K step; each
+// item_gemm_rm_direct, row-major weights for single-N8 items (NT 1): no staging and no CTA barrier per K step; each
 // warp reads its lane's token (xrow / xsrow: token g's value row / scale words) where it uses it, and loads the
 // weights one K step ahead, as item_gemm's single-N8 path. Only sub-tile 0 is computed; the others stay zero.
 template <int NT>
@@ -512,148 +524,122 @@ __device__ __forceinline__ void item_gemm_rm_direct(float (&acc)[kNbPerWarp][NT]
     }
 }
 
-// item_gemm on row-major weights (W4A8, SM120_FP4_RM): W [rows][K/2] bytes, low nibble first. Row g of block nb is
-// row nb * rpb + g, row g + 8 is that + roff (W13: rpb 8, roff I for gate rows then up rows, or W at the gate rows
-// and roff -I for up rows first; W2: rpb 16, roff 8).
-// Within each 32-wide scale block the K order is permuted for both operands (MMA k = 16p + 4c + i reads element
-// 8c + 2i + p): lane c loads 16 contiguous bytes (block c of a K128) of rows g and g + 8, the quad transposes, and
-// lane c holds bytes 4c..4c+3 of every block, whose even / odd nibbles are its A registers of k 4c.. / 16+4c..
-// (`expand`, as for the packed layout); its activation bytes 8c..8c+7 split the same way (byte_perm).
-// The item's tokens are the same for its 8 warps: the whole CTA stages their activations (xr / xs: token tk's value
-// row / scale words, the item's live sub-tiles only) one K step ahead with cp.async into sx / ss ([2][kT] rows, double
-// buffered), and every warp reads them from shared memory instead of each loading them from global memory.
-// Every thread of the CTA calls it.
+// Row-major weights (W4A8, SM120_FP4_RM): W [rows][K/2] bytes, low nibble first. Row g of block nb is row
+// nb * rpb + g, row g + 8 is that + roff (W13: rpb 8, roff I for gate rows then up rows, or W at the gate rows and
+// roff -I for up rows first; W2: rpb 16, roff 8). Within each 32-wide scale block the K order is permuted for both
+// operands (MMA k = 16p + 4c + i reads element 8c + 2i + p): lane c holds bytes 4c..4c+3 of every block of rows g and
+// g + 8, whose even / odd nibbles are its A registers of k 4c.. / 16+4c.. (`expand`, as for the packed layout); its
+// activation bytes 8c..8c+7 split the same way (byte_perm). 8-token items (item_gemm_rm_direct) load block c of a K128
+// and quad-transpose; wider items (item_gemm_rm_ring) load 4 rows x 128 B and exchange through shared memory.
+// item_gemm_rm for 16 / 32-token items (NT 2 / 4): an activation ring as item_gemm's on the packed layout. The item's
+// token rows reach shared memory a K step (kStageB bytes a token) at a time in kRmS stages; every warp copies its NT
+// rows of a stage with 16 B cp.async and arrives on the stage's full barrier when they land, and on its empty barrier
+// once its MMAs are done with it: no CTA barrier per K step, a warp may run ahead of the slowest by up to kRmS - 2
+// steps. The weights: load i of a K step is 4 rows x 128 contiguous bytes (block rows 4 (i % 2) + lane / 8, + roff for
+// i >= 2; 8 rows x 64 B per load read ~10% below the DRAM rate on 6000D), loaded at the step (the compiler overlaps the
+// next step's loads), and reach the MMA layout through the warp's wx rows (kWxRow words each: word w of 16 B column q
+// of row ρ at ρ kWxRow + 8 w + q, so lane (g, c) reads word c of a row's 8 columns, its 8 32-blocks, in two 16 B loads).
+// Registers (two CTAs per SM, 128 each): one weight pointer and int offsets, the scale words through xs where used.
+// seq: stage uses so far (the barriers' phases), the same in every thread. Every thread of the CTA calls it.
 template <int NT>
-__device__ __forceinline__ void item_gemm_rm(float (&acc)[kNbPerWarp][NT][4], const uint8_t *W, const uint32_t *WS,
-                                             int nb0, int rpb, int roff, int K, const uint8_t *const *xr,
-                                             const uint32_t *const *xs, uint8_t *sx, uint32_t *ss, int lane, int nsub) {
-    constexpr int kT = kTile * NT;
-    const int g = lane / 4, c = lane % 4;
-    if constexpr (NT == 1) {  // single N8: each warp reads its activations itself, warps unsynchronized
-        item_gemm_rm_direct<NT>(acc, W, WS, nb0, rpb, roff, K, xr[g], xs[g], lane);
-        return;
-    }
-    const int ntk = (NT == 1 ? 1 : nsub) * kTile;
-    auto stage = [&](int k0, int b) {
-        for (int u = threadIdx.x; u < ntk * (kStageB / 16); u += blockDim.x) {
-            const int tk = u / (kStageB / 16), q = u % (kStageB / 16);
-            cp_async16(sx + (b * kT + tk) * kStageRow + q * 16, xr[tk] + k0 * 64 + q * 16);
+__device__ __forceinline__ void item_gemm_rm_ring(float (&acc)[kNbPerWarp][NT][4], const uint8_t *W, const uint32_t *WS,
+                                                  int nb0, int rpb, int roff, int K, const uint8_t *const *xr,
+                                                  const uint32_t *const *xs, uint8_t *ring, uint64_t *full,
+                                                  uint64_t *empty, uint32_t &seq, uint32_t *wx, int lane, int nsub) {
+    static_assert(kNbPerWarp == 1, "item_gemm_rm_ring: one block per warp");
+    constexpr int kT = kTile * NT, kSw = kUnroll / 2;
+    const int warp = threadIdx.x / 32, g = lane / 4, c = lane % 4;
+    const int kch = K / 64, kw = K / kSfWordK, nst = kch / kUnroll;
+    const uint4 *wp0 = reinterpret_cast<const uint4 *>(W + ptrdiff_t(nb0 * rpb + lane / 8) * (K / 2)) + lane % 8;
+    const int ws4 = 4 * (K / 32), wsr = roff * (K / 32);  // uint4 per 4 rows, per roff rows
+    const uint32_t *sp0 = WS + size_t(nb0) * kw * 16 + g + (lane & 1) * 8;
+#pragma unroll
+    for (int s = 0; s < NT; ++s) acc[0][s][0] = acc[0][s][1] = acc[0][s][2] = acc[0][s][3] = 0.f;
+    uint4 wq[kRmLoads];
+    uint32_t sfa[kSw];
+    // this warp's NT rows of each stage: lane chunk m is row row0 + m * 32 / kCpr, 16 B column col16
+    constexpr int kCpr = kStageB / 16, kM = NT * kCpr / 32;
+    static_assert(32 % kCpr == 0 && kM >= 1, "chunks per lane");
+    const int row0 = warp * NT + lane / kCpr, col16 = (lane % kCpr) * 16;
+    const uint32_t sq = seq;
+    auto issue = [&](int i) {  // this warp's share of K step i -> stage use sq + i
+        const uint32_t u = sq + uint32_t(i), slot = u % kRmS;
+        if (u >= uint32_t(kRmS)) rm_mbar_wait(rm_sm_u32(empty + slot), (u / kRmS - 1) & 1);
+        const uint32_t base = rm_sm_u32(ring + slot * (kT * kRmXPad));
+#pragma unroll
+        for (int m = 0; m < kM; ++m) {
+            const int row = row0 + m * (32 / kCpr);
+            if (row < nsub * kTile)  // the sub-tiles past the item's tokens are not copied (nor read)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(base + row * kRmXPad + col16),
+                             "l"(xr[row] + col16 + size_t(i) * kStageB)
+                             : "memory");
         }
-        for (int tk = threadIdx.x; tk < ntk; tk += blockDim.x)
-            cp_async8(ss + (b * kT + tk) * kStageW, xs[tk] + k0 / 2);
-        cp_async_commit();
+        asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(rm_sm_u32(full + slot)) : "memory");
     };
-    const int kch = K / 64, kw = K / kSfWordK;
-    const uint4 *wp[kNbPerWarp][2];
-    const uint32_t *sp[kNbPerWarp];
+    for (int i = 0; i < min(kRmS - 1, nst); ++i) issue(i);
+#pragma unroll 1
+    for (int i = 0; i < nst; ++i) {
+        const int k0 = i * kUnroll;
 #pragma unroll
-    for (int j = 0; j < kNbPerWarp; ++j) {
+        for (int q = 0; q < kRmLoads; ++q) wq[q] = __ldcs(wp0 + (q % 2) * ws4 + (q / 2) * wsr + k0 * 2);
 #pragma unroll
-        for (int r = 0; r < 2; ++r)
-            wp[j][r] = reinterpret_cast<const uint4 *>(W + ptrdiff_t((nb0 + j) * rpb + g + r * roff) * (K / 2)) + c;
-        sp[j] = WS + size_t(nb0 + j) * kw * 16 + g + (lane & 1) * 8;
-    }
+        for (int s = 0; s < kSw; ++s) sfa[s] = __ldg(sp0 + (k0 / 2 + s) * 16);
+        uint32_t wv[kUnroll][2][2];  // [K64 chunk][K32 step][row g / g + 8]
 #pragma unroll
-    for (int j = 0; j < kNbPerWarp; ++j)
+        for (int r = 0; r < 2; ++r) {  // rows g, then g + 8
+            __syncwarp();
 #pragma unroll
-        for (int s = 0; s < NT; ++s) acc[j][s][0] = acc[j][s][1] = acc[j][s][2] = acc[j][s][3] = 0.f;
-    constexpr int kSw = kUnroll / 2;  // scale words per unrolled step
-    constexpr int kQ = kUnroll / 2;   // K128 chunks per unrolled step
-    // explicit second buffer for every NT: the quad shuffles are warp-synchronous, so the compiler does not hoist the
-    // next step's loads above them (with NT 2 and an unrolled loop instead, 16-token items were ~13% slower)
-    constexpr bool kDb = true;
-    uint4 wq[kNbPerWarp][kQ][2], wn[kNbPerWarp][kQ][2];
-    uint32_t sfa[kNbPerWarp][kSw], sfn[kNbPerWarp][kSw];
-    auto load = [&](int k0, uint4 (&q)[kNbPerWarp][kQ][2], uint32_t (&sf)[kNbPerWarp][kSw]) {
-#pragma unroll
-        for (int p = 0; p < kQ; ++p)
-#pragma unroll
-            for (int j = 0; j < kNbPerWarp; ++j)
-#pragma unroll
-                for (int r = 0; r < 2; ++r) q[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 4);
-#pragma unroll
-        for (int s = 0; s < kSw; ++s)
-#pragma unroll
-            for (int j = 0; j < kNbPerWarp; ++j) sf[j][s] = __ldg(sp[j] + (k0 / 2 + s) * 16);
-    };
-    stage(0, 0);
-    if constexpr (kDb) load(0, wq, sfa);
-#pragma unroll 2
-    for (int k0 = 0; k0 < kch; k0 += kUnroll) {
-        const int buf = (k0 / kUnroll) & 1;
-        if (k0 + kUnroll < kch) {
-            stage(k0 + kUnroll, buf ^ 1);
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
+            for (int ii = 0; ii < 2; ++ii) {
+                uint32_t *d = wx + (4 * ii + lane / 8) * kWxRow + lane % 8;
+                const uint4 v = wq[2 * r + ii];
+                d[0] = v.x, d[8] = v.y, d[16] = v.z, d[24] = v.w;
+            }
+            __syncwarp();
+            const uint4 a0 = *reinterpret_cast<const uint4 *>(wx + g * kWxRow + c * 8);
+            const uint4 a1 = *reinterpret_cast<const uint4 *>(wx + g * kWxRow + c * 8 + 4);
+            wv[0][0][r] = a0.x, wv[0][1][r] = a0.y, wv[1][0][r] = a0.z, wv[1][1][r] = a0.w;
+            wv[2][0][r] = a1.x, wv[2][1][r] = a1.y, wv[3][0][r] = a1.z, wv[3][1][r] = a1.w;
         }
-        if constexpr (kDb) {
-            if (k0 + kUnroll < kch) load(k0 + kUnroll, wn, sfn);
-        } else {
-            load(k0, wq, sfa);
-        }
-        __syncthreads();  // this step's activations staged by every thread
-        uint32_t wv[kNbPerWarp][kUnroll][2][2];  // [block][K64 chunk][K32 step][row g / g + 8]
+        const uint32_t u = sq + uint32_t(i), slot = u % kRmS;
+        rm_mbar_wait(rm_sm_u32(full + slot), (u / kRmS) & 1);
+        const uint8_t *xst = ring + slot * (kT * kRmXPad);
 #pragma unroll
-        for (int p = 0; p < kQ; ++p)
-#pragma unroll
-            for (int j = 0; j < kNbPerWarp; ++j)
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    uint32_t v[4] = {wq[j][p][r].x, wq[j][p][r].y, wq[j][p][r].z, wq[j][p][r].w};
-                    quad_transpose(v, c);  // v[b]: bytes 4c..4c+3 of 32-block b of this K128
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) wv[j][p * 2 + b / 2][b % 2][r] = v[b];
-                }
-#pragma unroll
-        for (int u = 0; u < kUnroll; ++u) {
-            const int kc = k0 + u;
+        for (int uu = 0; uu < kUnroll; ++uu) {
+            const int kc = k0 + uu;
             uint32_t sfb[NT];
 #pragma unroll
-            for (int s = 0; s < NT; ++s)
-                sfb[s] = NT == 1 || s < nsub ? ss[(buf * kT + s * kTile + g) * kStageW + (kc - k0) / 2] : 0u;
+            for (int s = 0; s < NT; ++s) sfb[s] = s < nsub ? __ldg(xs[s * kTile + g] + kc / 2) : 0u;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int step = kc * 2 + h;
-                const uint16_t sel = uint16_t(step & 3);
+                const uint16_t sel = uint16_t((kc * 2 + h) & 3);
                 uint32_t b0[NT], b1[NT];  // activation elements 8c + {0, 2, 4, 6} / 8c + {1, 3, 5, 7}
 #pragma unroll
                 for (int s = 0; s < NT; ++s) {
-                    if (NT > 1 && s >= nsub) {  // past the tile's tokens (warp-uniform)
+                    if (s >= nsub) {  // past the item's tokens (CTA-uniform)
                         b0[s] = b1[s] = 0u;
                         continue;
                     }
-                    const uint2 x = reinterpret_cast<const uint2 *>(sx + (buf * kT + s * kTile + g) * kStageRow)
-                        [((kc - k0) * 2 + h) * 4 + c];
+                    const uint2 x =
+                        *reinterpret_cast<const uint2 *>(xst + (s * kTile + g) * kRmXPad + (uu * 2 + h) * 32 + c * 8);
                     b0[s] = __byte_perm(x.x, x.y, 0x6420u);
                     b1[s] = __byte_perm(x.x, x.y, 0x7531u);
                 }
+                uint32_t wa[4];  // even nibbles (elements 8c + 2i) of rows g / g + 8, then the odd ones
+                expand(wv[uu][h][0], wa[0], wa[2]);
+                expand(wv[uu][h][1], wa[1], wa[3]);
 #pragma unroll
-                for (int j = 0; j < kNbPerWarp; ++j) {
-                    uint32_t wa[4];  // even nibbles (elements 8c + 2i) of rows g / g + 8, then the odd ones
-                    expand(wv[j][u][h][0], wa[0], wa[2]);
-                    expand(wv[j][u][h][1], wa[1], wa[3]);
-#pragma unroll
-                    for (int s = 0; s < NT; ++s)
-                        if (NT == 1 || s < nsub) mma_w4a8(acc[j][s], wa, b0[s], b1[s], sfa[j][u / 2], sel, sfb[s], sel);
-                }
+                for (int s = 0; s < NT; ++s)
+                    if (s < nsub) mma_w4a8(acc[0][s], wa, b0[s], b1[s], sfa[uu / 2], sel, sfb[s], sel);
             }
         }
-        if constexpr (kDb) {
-#pragma unroll
-            for (int j = 0; j < kNbPerWarp; ++j) {
-#pragma unroll
-                for (int p = 0; p < kQ; ++p) wq[j][p][0] = wn[j][p][0], wq[j][p][1] = wn[j][p][1];
-#pragma unroll
-                for (int s = 0; s < kSw; ++s) sfa[j][s] = sfn[j][s];
-            }
-        }
-        __syncthreads();  // every warp is done with this buffer before the next step stages into it
+        __syncwarp();
+        if (lane == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(rm_sm_u32(empty + slot)) : "memory");
+        if (i + kRmS - 1 < nst) issue(i + kRmS - 1);
     }
+    seq = sq + uint32_t(nst);
 }
 
-// item_gemm for packed W4A8 weights on items of 16 or 32 tokens (NT 2 / 4), the way item_gemm_rm runs them: the CTA
-// stages the item's activations (xr / xs, its live sub-tiles only) into sx / ss one K step ahead, the weights are
+// item_gemm for packed W4A8 weights on items of 16 or 32 tokens (NT 2 / 4): the CTA stages the item's activations (xr / xs, its live sub-tiles only) into sx / ss one K step ahead, the weights are
 // loaded one K step ahead into a second register buffer, and the sub-tiles past the item's tokens (nsub, CTA-uniform)
 // take no MMA. The packed fragments need no transpose: lane L's 16 bytes of a K64 chunk are its A registers of the
 // chunk's two K32 steps (`expand`), its activation words step * 8 + c and + 4 in the natural order. Every thread of the
@@ -828,7 +814,11 @@ __device__ __forceinline__ void store_q(uint8_t *dst, const uint32_t (&q)[kQW]) 
 }
 
 struct Map {  // per-expert token bookkeeping, built identically by every CTA after the routing exchange
+#if SM120_FP4_RM
+    uint16_t cnt[kMaxWorld][kMaxEl];  // 16 bit (a count stays below 65536): the RM build's smem holds the ring + wx
+#else
     int cnt[kMaxWorld][kMaxEl];
+#endif
     int ne[kMaxEl];
     int tiles_prefix[kMaxEl + 1];
     int lag;  // queue: FC2 of tile t follows FC1 of tile t + lag
@@ -955,11 +945,16 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
     __shared__ Map m;
     __shared__ int s_item, s_ok, s_epoch, s_last;
     // L1: [tok][64 inter] / L2: [tok][128 hidden] fp32 / dispatch: one FP4 token row (H/2 + H/kSfVec bytes).
-    // W4A8: the same bytes hold item_gemm_rm's / item_gemm_pk's activation staging while an item's GEMM runs (the
-    // epilogues use s_tile only after it)
+    // W4A8: the same bytes hold item_gemm_pk's activation staging / item_gemm_rm_ring's ring while an item's GEMM runs
+    // (the epilogues use s_tile only after it)
 #if SM120_FP4_A8
     constexpr int kSx = 2 * kT * kStageRow, kSxs = kSx + 2 * kT * kStageW * 4;
+#if SM120_FP4_RM  // the row-major build's 16 / 32-token items run item_gemm_rm_ring (its ring overlays s_tile)
+    constexpr int kRing = NT > 1 ? kRmS * kT * kRmXPad : 0;
+    constexpr int kRaw = kT * kRowsPerItem * 4 > kRing ? kT * kRowsPerItem * 4 : kRing;
+#else
     constexpr int kRaw = kT * kRowsPerItem * 4 > kSxs ? kT * kRowsPerItem * 4 : kSxs;
+#endif
 #else
     constexpr int kRaw = kT * kRowsPerItem * 4;
 #endif
@@ -971,11 +966,25 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
     __shared__ const uint8_t *s_xr[kT];  // the item's token rows: values / scale words
     __shared__ const uint32_t *s_xs[kT];
 #endif
+#if SM120_FP4_RM
+    __shared__ __align__(16) uint32_t s_wx[kWarps][8 * kWxRow];  // item_gemm_rm_ring's weight exchange, per warp
+    __shared__ __align__(8) uint64_t s_rfull[kRmS], s_rempty[kRmS];  // its activation ring's stage barriers
+    uint32_t rseq = 0;                                               // its stage uses so far (the same in every thread)
+#endif
 
     unsigned long long st_[16] = {gtime()};  // 0 start 1 pushed 2 flags 3 work end 4 comb flags 5 end 6 L1-wait ns 7 items 8 route-push 9 route-ok 10 map 11 pf 12 flag-sent 13 last FC1 14 first FC2 15 comb release
     if (threadIdx.x == 0) {
         s_epoch = *reinterpret_cast<volatile int *>(a.ctr + kCtrEpoch) + 1;
         s_ok = 1;  // cleared by a timed-out wait
+#if SM120_FP4_RM
+        if (NT > 1) {
+            for (int st = 0; st < kRmS; ++st) {
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(rm_sm_u32(&s_rfull[st])), "r"(kWarps * 32));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(rm_sm_u32(&s_rempty[st])), "r"(kWarps));
+            }
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+#endif
     }
     __syncthreads();
     const int epoch = s_epoch;
@@ -1014,7 +1023,14 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
         __syncthreads();
         for (int u = threadIdx.x; u < a.T * TOPK; u += blockDim.x) {
             const int e = a.topk_ids[u];
+#if SM120_FP4_RM
+            if (e >= 0) {  // the count's half of its 32-bit word
+                const int f = (e / EL) * kMaxEl + e % EL;
+                atomicAdd(reinterpret_cast<unsigned *>(&m.cnt[0][0]) + f / 2, 1u << (16 * (f & 1)));
+            }
+#else
             if (e >= 0) atomicAdd(&m.cnt[e / EL][e % EL], 1);
+#endif
         }
         __syncthreads();
         // the counts go to the half of the peer's route region this call's epoch parity picks: a peer that sends this
@@ -1328,10 +1344,19 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
                 }
                 __syncthreads();
                 // gate rows: block row g, up rows: g + 8 (I rows apart, before or after the gate rows)
-                item_gemm_rm<NT>(acc, reinterpret_cast<const uint8_t *>(a.w13 + el * w13_expert) +
-                                          (a.w13_up_first ? size_t(I) * (H / 2) : 0),
-                                 a.ws13 + el * ws13_expert, nb0, 8, a.w13_up_first ? -I : I, H, s_xr, s_xs, s_sx, s_ss,
-                                 lane, (ntok + kTile - 1) / kTile);
+                {
+                    const uint8_t *w13 = reinterpret_cast<const uint8_t *>(a.w13 + el * w13_expert) +
+                                         (a.w13_up_first ? size_t(I) * (H / 2) : 0);
+                    if constexpr (NT > 1) {
+                        item_gemm_rm_ring<NT>(acc, w13, a.ws13 + el * ws13_expert, nb0, 8, a.w13_up_first ? -I : I, H, s_xr,
+                                              s_xs, s_raw, s_rfull, s_rempty, rseq, s_wx[warp], lane,
+                                              (ntok + kTile - 1) / kTile);
+                        __syncthreads();  // every warp is done with the ring (the epilogue's s_tile overlays it)
+                    } else {
+                        item_gemm_rm_direct<NT>(acc, w13, a.ws13 + el * ws13_expert, nb0, 8, a.w13_up_first ? -I : I, H,
+                                                s_xr[g], s_xs[g], lane);
+                    }
+                }
 #else
 #if SM120_FP4_A8
                 if constexpr (NT > 1) {  // packed W4A8, 16 / 32-token items: staged, empty sub-tiles skipped
@@ -1402,8 +1427,15 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
                     s_xs[threadIdx.x] = a.inter_s + r * (I / kSfWordK);
                 }
                 __syncthreads();
-                item_gemm_rm<NT>(acc, reinterpret_cast<const uint8_t *>(a.w2 + el * w2_expert), a.ws2 + el * ws2_expert,
-                                 nb0, 16, 8, I, s_xr, s_xs, s_sx, s_ss, lane, (ntok + kTile - 1) / kTile);
+                if constexpr (NT > 1) {
+                    item_gemm_rm_ring<NT>(acc, reinterpret_cast<const uint8_t *>(a.w2 + el * w2_expert),
+                                          a.ws2 + el * ws2_expert, nb0, 16, 8, I, s_xr, s_xs, s_raw, s_rfull, s_rempty, rseq,
+                                          s_wx[warp], lane, (ntok + kTile - 1) / kTile);
+                    __syncthreads();  // every warp is done with the ring (the epilogue's s_tile overlays it)
+                } else {
+                    item_gemm_rm_direct<NT>(acc, reinterpret_cast<const uint8_t *>(a.w2 + el * w2_expert),
+                                            a.ws2 + el * ws2_expert, nb0, 16, 8, I, s_xr[g], s_xs[g], lane);
+                }
 #else
 #if SM120_FP4_A8
                 if constexpr (NT > 1) {
