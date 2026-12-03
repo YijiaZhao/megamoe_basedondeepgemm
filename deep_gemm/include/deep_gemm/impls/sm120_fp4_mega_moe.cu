@@ -1041,9 +1041,12 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
         }
 #pragma unroll
         for (int o = 16; o; o >>= 1) tiles_max = max(tiles_max, __shfl_xor_sync(0xffffffffu, tiles_max, o));
-        if (lane == 0) {  // lag: one wave of CTAs (their static first items are FC1) + an expert's own later tiles
+        if (lane == 0) {  // lag: one wave of CTAs (their static first items are FC1) + an expert's own later tiles;
+            // beyond 16 ranks one wave only: the last `lag` tiles' FC2 partials leave over the NIC after the weight
+            // stream, and the shorter burst ends the layer 1-5 % earlier at 64-224 tokens per rank (HLJ EP32)
             m.tiles_prefix[0] = 0;
-            m.lag = min(tiles_sum, (int(gridDim.x) + 2 * I / kRowsPerItem - 1) / (2 * I / kRowsPerItem) + tiles_max);
+            m.lag = min(tiles_sum, (int(gridDim.x) + 2 * I / kRowsPerItem - 1) / (2 * I / kRowsPerItem) +
+                                       (W > 16 ? 0 : tiles_max));
         }
     }
     __syncthreads();
@@ -1799,12 +1802,13 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
             // there). Beyond 8 ranks 16-token items hold out to e 48 (the FP8 rows are twice the bytes per token),
             // except for experts of H >= 5120 (DeepSeek-V4.1-Flash, 17.7 MB each), whose second pass of the weights
             // costs more than the wider item from e 16: 32-token items there (EP16 / EP32, CX8 and HLJ hosts; the H 4096
-            // shapes gain nothing from them; the docs' "Tokens per item")
+            // shapes gain nothing from them; the docs' "Tokens per item"). Beyond 16 ranks 32-token items also from e 48
+            // (I >= 2048): 64-token items hold the NIC peers' FC2 partials back longer (HLJ EP32, 64-256 tokens per rank)
             if (a.W <= 8) {
                 if (a.I >= 2048) nt = e <= 8.f ? 1 : e < 16.f ? 2 : e < 32.f ? 4 : 8;
                 else nt = e < 16.f ? 1 : e < 48.f ? 2 : 8;
             } else {
-                if (a.I >= 2048) nt = e <= 12.f ? 1 : e < 16.f ? 2 : e < 48.f ? (a.H >= 5120 ? 4 : 2) : 8;
+                if (a.I >= 2048) nt = e <= 12.f ? 1 : e < 16.f ? 2 : e < 48.f ? (a.H >= 5120 ? 4 : 2) : a.W > 16 ? 4 : 8;
                 else nt = e < 32.f ? 1 : e < 96.f ? 2 : 8;
             }
         } else {
