@@ -23,7 +23,7 @@ sys.path.insert(0, GC_ROOT)
 from tests.test_sm120_gc_moe import (build_tokens, cast_grouped_weights_to_fp4, cast_tokens_to_fp8,  # noqa: E402
                                      pack_ue8m0_weight_scales, dequantize_mxfp4)
 
-SHAPES = {"readme": (3072, 1280, 384, 8), "dsv41": (5120, 2304, 384, 6), "glm53flash": (4096, 2048, 256, 8), "dsv4flash": (4096, 2048, 256, 6)}  # H, I, E, top-k
+SHAPES = {"readme": (3840, 1280, 384, 8), "dsv41": (5120, 2304, 384, 6), "glm53flash": (4096, 2048, 256, 8), "dsv4flash": (4096, 2048, 256, 6)}  # H, I, E, top-k
 CLAMP = 10.0
 
 

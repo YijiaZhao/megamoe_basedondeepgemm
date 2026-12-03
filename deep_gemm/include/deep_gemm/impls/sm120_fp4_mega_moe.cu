@@ -127,8 +127,10 @@ constexpr int kSigChunk = 5 * kMaxWorld;  // + chunk * kMaxWorld + source rank
 __host__ __device__ __forceinline__ int chunk_first(int g, int EL) { return g * EL / kDispChunks; }  // its first expert
 __host__ __device__ __forceinline__ bool chunked(int n, int W, int chunk_rows) { return n * W >= chunk_rows; }
 
-// a pool row: H/kXB E2M1 / E4M3 values, H/kSfVec scale bytes, then 16 bytes holding the int source token*8 + k
-__host__ __device__ __forceinline__ int pool_rx(int H) { return H / kXB + H / kSfVec + 16; }
+// a pool row: H/kXB E2M1 / E4M3 values, H/kSfVec scale bytes (padded, sf_rx), then 16 bytes holding the int source token*8 + k
+// (the scale bytes padded to 16, so rows stay 16 B aligned: H / kSfVec need not be a multiple of 16, e.g. H 3840)
+__host__ __device__ __forceinline__ int sf_rx(int H) { return (H / kSfVec + 15) / 16 * 16; }
+__host__ __device__ __forceinline__ int pool_rx(int H) { return H / kXB + sf_rx(H) + 16; }
 
 struct Peers {
     uint8_t *pool[kMaxWorld];       // [EL][W][TCAP] pool rows                    (dest-owned)
@@ -926,7 +928,7 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                         s_dstk[warp] = dst;
                         uint8_t *rec = is_gin(a, dst) ? a.gin.s_row + (size_t(dst) * TCAP * TOPK + s_pk[warp]) * pool_rx(H)
                                                       : a.peers.pool[dst] + size_t(row) * pool_rx(H);
-                        *reinterpret_cast<int *>(rec + H / kXB + H / kSfVec) = t * 8 + warp;
+                        *reinterpret_cast<int *>(rec + H / kXB + sf_rx(H)) = t * 8 + warp;
                     }
                 }
             }
@@ -952,7 +954,7 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                     store_q_perm(reinterpret_cast<uint32_t *>(s_q), gi * kQW, q4);
                 }
                 __syncthreads();
-                const int nq = ng * kSfVec / kXB / 16, per = nq + ng / 16;  // uint4 per copy: data + scales
+                const int nq = ng * kSfVec / kXB / 16, per = nq + (ng + 15) / 16;  // uint4 per copy: data + scales (padded)
                 const int oq = g0 * kSfVec / kXB / 16, os = g0 / 16;      // the chunk's uint4 offsets in the row
                 for (int u = threadIdx.x; u < TOPK * per; u += blockDim.x) {
                     const int k = u / per, q = u % per;
@@ -1113,7 +1115,7 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
             for (int e2 = 0; e2 < el; ++e2) pk += m.cnt[w][e2];
             return a.gin.r_row + (size_t(w) * TCAP * TOPK + pk) * RX;
         };
-        auto meta_of = [&](int el, int w, int i) { return *reinterpret_cast<const int *>(row_ptr(el, w, i) + H / kXB + H / kSfVec); };
+        auto meta_of = [&](int el, int w, int i) { return *reinterpret_cast<const int *>(row_ptr(el, w, i) + H / kXB + sf_rx(H)); };
         const int g = lane / 4, c = lane % 4;
         const size_t w13_expert = size_t(2 * I / 16) * (H / 64) * 32, ws13_expert = size_t(2 * I / 16) * (H / kSfWordK) * 16;
         const size_t w2_expert = size_t(H / 16) * (I / 64) * 32, ws2_expert = size_t(H / 16) * (I / kSfWordK) * 16;
@@ -1646,7 +1648,7 @@ static size_t align_up(size_t v) { return (v + 255) & ~size_t(255); }
 static void layout(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool window) {
     TORCH_CHECK(world <= kMaxWorld && EL <= kMaxEl && TOPK <= 8, "world / experts / top-k out of range");
     // K256 steps of the GEMM loop (and the W4A4 activation vector loads): H and I multiples of 256
-    TORCH_CHECK(H % kRowsPerItem == 0 && I % kRowsPerItem == 0 && H % (16 * kSfVec) == 0 && H % 256 == 0 && I % 256 == 0,
+    TORCH_CHECK(H % kRowsPerItem == 0 && I % kRowsPerItem == 0 && H % 256 == 0 && I % 256 == 0,
                 "unsupported hidden / intermediate size");
     g.rank = rank, g.world = world, g.EL = EL, g.TCAP = TCAP, g.H = H, g.I = I, g.TOPK = TOPK;
     const size_t rows = size_t(EL) * world * TCAP;

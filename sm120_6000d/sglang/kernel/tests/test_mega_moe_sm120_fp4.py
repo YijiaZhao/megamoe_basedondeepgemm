@@ -1,7 +1,7 @@
 # SM120 W4A4 MegaMoE (deep_gemm/mega/sm120_fp4.py): MXFP4 and NVFP4.
 #   torchrun --nproc_per_node=8 tests/test_mega_moe_sm120_fp4.py verify mxfp4 [small|readme|wide]
 #       EP vs a quantization-exact reference, every tokens-per-item width (small: H512 / I256 / E128 / top-6;
-#       readme: the README shape H3072 / I1280 / E384 / top-8; wide: H5120 / I256 / E128 / top-6, the token goes
+#       readme: the SM120 README shape H3840 / I1280 / E384 / top-8; wide: H5120 / I256 / E128 / top-6, the token goes
 #       out in several dispatch chunks)
 #   torchrun --nproc_per_node=8 tests/test_mega_moe_sm120_fp4.py bench nvfp4 2 4 8 16 64 256 512 1024
 #       cold-L2 kernel time, README shape (SHAPE=dsv41: DeepSeek-V4.1-Flash), global M tokens (TILE=8/16 forces the tokens per item); `w4a8` is this
@@ -112,7 +112,7 @@ def routing(t, e, k, seed):
 
 SHAPES = {  # hidden, intermediate, experts, top-k
     'small': (512, 256, 128, 6),
-    'readme': (3072, 1280, 384, 8),  # the README's validated shape (48 local experts at EP8)
+    'readme': (3840, 1280, 384, 8),  # the SM120 README shape (48 local experts at EP8)
     'wide': (5120, 256, 128, 6),
     'dsv41': (5120, 2304, 384, 6),  # DeepSeek-V4.1-Flash routed experts (bench: SHAPE=dsv41)
     'dsv41_draft': (5120, 2304, 128, 3),  # its DSPARK draft model's MoE
