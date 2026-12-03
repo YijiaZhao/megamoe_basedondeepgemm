@@ -180,11 +180,18 @@ grid = 每 SM 两个 CTA × SM 数（6000D：312 个 CTA）。每个 CTA 256 线
   dispatch 结束后由最后一个离开 dispatch 的 CTA 每个对端一次 put，写到对端的接收区（`off_rrow`）；对端 FC1/FC2 读
   网卡来源的行时按同一压缩下标（`row_ptr`）。每行一次 put 时受网卡消息速率限制（.3 MXFP4 M1024：每行 put 1047 µs，
   打包 888 µs）。没有去重。
+- **去程分段**（`kDispChunks` = 4）：一对 rank 的行数够多时（n 行 × rank 数 × 行字节 ≥ 512 行 DeepSeek-V4.1 W4A8 的字节，
+  `Args::chunk_rows` 由 host 换算成行数；均衡路由 top-6 约每 rank 86 token，W4A4 行字节减半所以要两倍 token），一个对端的行按
+  对端本地专家分 4 段各发一次 put，每段一个信号（`kSigChunk + 段 × kMaxWorld + 源 rank`，固定在 `(src + dst) % nctx` 的上下文上，
+  接收方只读一个上下文）。FC1 item 在领取时只等自己专家那一段从所有网卡来源到齐（`gate_item` / `wait_chunk`），数据边到边算。
+  行数少时派发本来就短，分段的等待比省下的多，仍是一次 put。等待放在 item 循环里即使不执行也会让小 token 慢 3–15%（寄存器分配
+  变差），所以 kernel 按 `kGate` 编两份，host 在本 rank 的 T × top-k 行达到阈值时才用带等待的那份；设备端阈值用整数行数比较，
+  换成字节乘法也会让小 token 慢 15–20%。
 - **每个对端的副本数**：每个 CTA 开头用整个 CTA 并行数一次（`s_ncopy`），发 put、等回程信号、收尾累加信号总数都读它；
   原来是单线程在收尾时遍历 T×top-k，.3 上 M1024 收尾就要约 350 µs。
 - **回程打包**：一个 tile 的 FC2 全部完成后（`kCtrTile` 计数），发往同一源 rank 的连续行一次 put。这些行在暂存区按
   “(本地专家, slot)”压缩顺序排列；源 rank 用 `cidx[t][k]` 找到自己的那一行。
-- **信号代替 flag**：每个 put 给接收方的一个信号加上它带的行数（路由计数是 1）。信号按“种类 × 源 rank”编号（`kSigRoute/Rows/Comb + rank`），
+- **信号代替 flag**：每个 put 给接收方的一个信号加上它带的行数（路由计数是 1）。信号按“种类 × 源 rank”编号（`kSigRoute/Rows/Comb + rank`，分段的行另见上），
   接收方等累计值到期望（不变量 6）。
 - **实测**（单机 .20，所有 rank 共用 `mlx5_0`）：上面两项打包合起来，比每块数据单独 put 快 1.2×（M2）到 4.7×（M512）。两项各自的贡献没有分开测。
 - **限制**：网卡版每 rank 最多 64 个 token（`kMaxTiles`）。

@@ -105,7 +105,7 @@ def _transport_module():  # by file path, as the tests load this module
 
 
 def _gin_session(world: int = 0):
-    key = ('session', world > 16)  # the session asks NCCL for 5 * kMaxWorld GIN signals
+    key = ('session', world > 16)  # the session asks NCCL for 21 * kMaxWorld GIN signals
     if key not in _EXT:
         _EXT[key] = _build('sm120_fp4_mega_moe_gin_session' + (_WIDE_TAG if key[1] else ''), _GIN_SRC,
                            _WIDE_FLAGS if key[1] else [], True)

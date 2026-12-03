@@ -109,18 +109,38 @@ constexpr int kCtrDispatch = 0, kCtrQueue = 1, kCtrL2Done = 2, kCtrErr = 3, kCtr
 constexpr int kCtrRoute = 6;  // CTAs done with the in-kernel router (Route)
 constexpr int kMaxRouteE = 384;  // in-kernel router: experts (logical)
 constexpr int kCtrFlag = 8, kCtrL1 = 16;  // kCtrFlag: local copies (epoch) of the route / rows / combine flags
+// GIN rows in chunks: chunks landed from every GIN source (reset per call), the lock of the CTA that polls them
+constexpr int kCtrRdy = 12, kCtrRdyLock = 13;
+#ifndef SM120_DISP_CHUNKS
+#define SM120_DISP_CHUNKS 4
+#endif
+// GIN dispatch: a peer's rows go in kDispChunks puts, chunk g its local experts [g EL / G, (g + 1) EL / G), each on
+// its own signal; an FC1 item waits for its expert's chunk from every GIN source instead of for every row, so the
+// FC1s start while the rows still stream in. Only for a pair with n W rows of at least kChunkBytesW (n its rows of
+// pool_rx bytes; DeepSeek-V4.1 W4A8: ~86 tokens per rank at top-6, balanced, W4A4 twice that): with fewer the dispatch
+// is short and the chunk waits cost more than they overlap (DeepSeek-V4.1 at EP32, W4A8 8-64 tokens per rank: +4-8 %,
+// W4A4 96: +5 %; W4A8 96-512: -2 to -21 %). The value is the HLJ EP8-32 crossover, not tuned beyond
+constexpr int kDispChunks = SM120_DISP_CHUNKS, kMaxChunks = 16;
+constexpr long long kChunkBytesW = 512ll * (5120 + 5120 / 32 + 16);  // 512 W4A8 rows of H 5120
+static_assert(kDispChunks >= 1 && kDispChunks <= kMaxChunks);
 // GIN: FC2 items done per tile (reset per call), cumulative signal totals received per kind and source (u64, kept)
 // sum over local experts of ceil(rows / 8): EL + W * TCAP * TOPK / 8; 2304: TCAP <= 64 at 16 ranks and top-8; the
 // 32-rank build's 6400: DeepSeek-V4.1's top-6 at EP32 up to 266 tokens per rank
 constexpr int kMaxTiles = SM120_FP4_MAX_TILES;
 constexpr int kCtrTile = kCtrL1 + kMaxEl, kCtrCum = kCtrTile + kMaxTiles;
-constexpr int kCtrInts = kCtrCum + 2 * 3 * kMaxWorld;
+constexpr int kCtrInts = kCtrCum + 2 * (3 + kMaxChunks) * kMaxWorld;
 static_assert(kCtrCum % 2 == 0, "the cumulative GIN totals must be 8-byte aligned");
 constexpr int kSigRoute = 0, kSigRows = kMaxWorld, kSigComb = 2 * kMaxWorld;  // GIN signal ids, + source rank
 // transport probe: GIN data signals [kSigProbe, + kMaxWorld), barrier signals [kSigProbe + kMaxWorld, + kMaxWorld)
-// (sm120_fp4_mega_moe_gin.cu: 5 kMaxWorld); the window's probe LSA signal slots: data [0, kMaxWorld), barrier
-// [kMaxWorld, 2 kMaxWorld) by source rank, kProbeSigStride u32 apart
+// (sm120_fp4_mega_moe_gin.cu: (5 + kMaxChunks) kMaxWorld); the window's probe LSA signal slots: data [0, kMaxWorld),
+// barrier [kMaxWorld, 2 kMaxWorld) by source rank, kProbeSigStride u32 apart
 constexpr int kSigProbe = 3 * kMaxWorld, kProbeSigStride = 32;
+constexpr int kSigChunk = 5 * kMaxWorld;  // + chunk * kMaxWorld + source rank
+__host__ __device__ __forceinline__ int chunk_first(int g, int EL) { return g * EL / kDispChunks; }  // its first expert
+__host__ __device__ __forceinline__ int pool_rx(int H);
+__host__ __device__ __forceinline__ bool chunked(int n, int W, int H) {
+    return kDispChunks > 1 && (long long)n * W * pool_rx(H) >= kChunkBytesW;
+}
 
 // a pool row: H/kXB E2M1 / E4M3 values, H/kSfVec scale bytes, then 16 bytes holding the int source token*8 + k
 __host__ __device__ __forceinline__ int pool_rx(int H) { return H / kXB + H / kSfVec + 16; }
@@ -221,11 +241,12 @@ __device__ __forceinline__ unsigned long long *gin_cum(int *ctr) {  // [3 kinds]
 __device__ __forceinline__ bool is_gin(const Args &a, int w) { return (a.gin.mask >> w) & 1u; }
 // the puts spread over the contexts' queue pairs by CTA and peer: the puts one CTA posts to several peers at once (a
 // thread per peer) go out in parallel instead of queueing on one context
+// (ctx >= 0: that context, which the receiver can tell from the pair alone)
 __device__ __forceinline__ void gin_put(const Args &a, int peer, size_t dst_off, size_t src_off, size_t bytes, int sig,
-                                        int add) {
+                                        int add, int ctx = -1) {
     const ncclDevComm &c = *static_cast<const ncclDevComm *>(a.gin.comm);
     const ncclWindow_t win = static_cast<ncclWindow_t>(a.gin.win);
-    ncclGin(c, (int(blockIdx.x) + peer) % a.gin.nctx)
+    ncclGin(c, ctx >= 0 ? ctx : (int(blockIdx.x) + peer) % a.gin.nctx)
         .put(ncclTeamWorld(c), peer, win, dst_off, win, src_off, bytes,
              ncclGin_WeakSignalAdd{ncclGinSignal_t(sig), uint64_t(add)});
 }
@@ -824,6 +845,54 @@ struct Map {  // per-expert token bookkeeping, built identically by every CTA af
     int lag;  // queue: FC2 of tile t follows FC1 of tile t + lag
 };
 
+#if SM120_FP4_GIN_DEVICE
+// warp: wait until GIN row chunk c has landed from every GIN source; returns the chunks landed (> c), -1 on timeout.
+// Whoever holds the lock reads the signals (lane w: source w) and publishes the leading chunks landed on kCtrRdy; the
+// others wait on that word.
+__device__ __noinline__ int wait_chunk(const Args &a, const Map &m, int c, int lane) {
+    int *ctr = a.ctr;
+    const ncclDevComm &gc = *static_cast<const ncclDevComm *>(a.gin.comm);
+    const uint64_t tw0 = gtime();
+    while (true) {
+        const int r = __shfl_sync(0xffffffffu, lane == 0 ? ld_acquire_gpu(ctr + kCtrRdy) : 0, 0);
+        if (r > c) return r;
+        if (gtime() - tw0 > kSpinNs) return -1;
+        if (!__shfl_sync(0xffffffffu, lane == 0 ? atomicCAS(ctr + kCtrRdyLock, 0, 1) == 0 : 0, 0)) {
+            __nanosleep(256);
+            continue;
+        }
+        // the chunks still out, all at once: relaxed reads of the one context source lane put them on, one fence after
+        uint32_t landed = 0;  // bit g: chunk g has landed from this lane's source
+        int n = 0;  // rows from this lane's source
+        for (int e = 0; e < a.EL && lane < a.W; ++e) n += m.cnt[lane][e];
+        if (lane < a.W && is_gin(a, lane) && chunked(n, a.W, a.H)) {
+            ncclGin gin(gc, (lane + a.rank) % a.gin.nctx);
+#pragma unroll
+            for (int g = 0; g < kDispChunks; ++g) {
+                if (g < r) continue;
+                int rows = 0;
+                for (int e = chunk_first(g, a.EL); e < chunk_first(g + 1, a.EL); ++e) rows += m.cnt[lane][e];
+                const unsigned long long v =
+                    gin.readSignal(ncclGinSignal_t(kSigChunk + g * kMaxWorld + lane), 64, cuda::memory_order_relaxed);
+                if (static_cast<long long>(v - gin_cum(ctr)[(3 + g) * kMaxWorld + lane] - rows) >= 0) landed |= 1u << g;
+            }
+        } else {
+            landed = ~0u;
+        }
+        __threadfence();  // the rows of the chunks seen landed are read after this (by the CTAs kCtrRdy releases)
+        int nr = r;
+        while (nr < kDispChunks && __all_sync(0xffffffffu, (landed >> nr) & 1u)) ++nr;
+        if (lane == 0) {
+            if (nr > r) {
+                __threadfence();
+                atomicMax(ctr + kCtrRdy, nr);
+            }
+            atomicExch(ctr + kCtrRdyLock, 0);
+        }
+    }
+}
+#endif
+
 __device__ __forceinline__ void token_src(const Map &m, int el, int j, int W, int &w, int &i) {
     w = 0;
     i = j;
@@ -852,6 +921,21 @@ __device__ __forceinline__ void item_decode(int item, int ntiles, int nblk1, int
         l1 = false, tile_g = ntiles - lag + j / nblk2, rb = j % nblk2;
     }
 }
+#if SM120_FP4_GIN_DEVICE
+// warp: an FC1 item of an expert in row chunk c >= rdy (the chunks this CTA knows landed) waits for that chunk;
+// returns the chunks known landed, -1 on timeout
+__device__ __noinline__ int gate_item(const Args &a, const Map &m, int item, int nblk1, int nblk2, int rdy, int lane) {
+    bool l1;
+    int tile_g, rb;
+    item_decode(item, m.tiles_prefix[a.EL], nblk1, nblk2, m.lag, l1, tile_g, rb);
+    if (!l1) return rdy;
+    int el = 0;
+    while (m.tiles_prefix[el + 1] <= tile_g) ++el;
+    int c = 0;
+    while (c + 1 < kDispChunks && chunk_first(c + 1, a.EL) <= el) ++c;
+    return c < rdy ? rdy : wait_chunk(a, m, c, lane);
+}
+#endif
 
 // A CTA's first item is static. The first CTAs dispatch this rank's tokens (and exchange the routing) and reach the
 // queue last, so the head of the queue goes to the last CTAs.
@@ -943,7 +1027,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int H = a.H, I = a.I, EL = a.EL, W = a.W, TOPK = a.TOPK, TCAP = a.TCAP;
     __shared__ Map m;
-    __shared__ int s_item, s_ok, s_epoch, s_last;
+    __shared__ int s_item, s_ok, s_epoch, s_last, s_rdy, s_chunked;  // s_rdy: GIN row chunks this CTA has seen land
     // L1: [tok][64 inter] / L2: [tok][128 hidden] fp32 / dispatch: one FP4 token row (H/2 + H/kSfVec bytes).
     // W4A8: the same bytes hold item_gemm_pk's activation staging / item_gemm_rm_ring's ring while an item's GEMM runs
     // (the epilogues use s_tile only after it)
@@ -976,6 +1060,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
     if (threadIdx.x == 0) {
         s_epoch = *reinterpret_cast<volatile int *>(a.ctr + kCtrEpoch) + 1;
         s_ok = 1;  // cleared by a timed-out wait
+        s_rdy = 0;
 #if SM120_FP4_RM
         if (NT > 1) {
             for (int st = 0; st < kRmS; ++st) {
@@ -1092,19 +1177,31 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
         uint8_t *s_q = reinterpret_cast<uint8_t *>(&s_tile[0][0]);  // [chunk values], then [chunk scale bytes]
         uint8_t *s_sc = s_q + kDispGroups * kSfVec / kXB;
         __shared__ int s_rowk[8], s_dstk[8], s_pk[8];
+        // the GIN copies' packed-index scan below reads the whole routing per copy: from shared memory (Map's storage,
+        // built after the dispatch; the route CTA is done with its counts) instead of a global load per entry. The
+        // P2P-only build keeps the global loads: its slot scan reads t TOPK entries, and the copy first is slower there
+        const int *ids = a.topk_ids;
+#if SM120_FP4_GIN_DEVICE
+        if (int(blockIdx.x) < a.T && a.T * TOPK * sizeof(int) <= sizeof(m.cnt)) {
+            int *s_ids = reinterpret_cast<int *>(&m.cnt[0][0]);
+            for (int u = threadIdx.x; u < a.T * TOPK; u += blockDim.x) s_ids[u] = a.topk_ids[u];
+            __syncthreads();
+            ids = s_ids;
+        }
+#endif
         for (int t = blockIdx.x; t < a.T; t += gridDim.x) {
             if (warp < TOPK) {  // warp k: destination row of copy k (slot = tokens t' < t routed to the same expert)
-                const int e = a.topk_ids[t * TOPK + warp];  // < 0: padding token, nothing to send
+                const int e = ids[t * TOPK + warp];  // < 0: padding token, nothing to send
                 int slot = 0;
-                for (int u = lane; u < t * TOPK; u += 32) slot += (a.topk_ids[u] == e);
+                for (int u = lane; u < t * TOPK; u += 32) slot += (ids[u] == e);
 #pragma unroll
                 for (int o = 16; o; o >>= 1) slot += __shfl_xor_sync(0xffffffffu, slot, o);
 #if SM120_FP4_GIN_DEVICE
                 if (e >= 0 && is_gin(a, e / EL)) {  // packed index of this copy's partial: routes to lower experts there
                     int pre = 0;
                     for (int u = lane; u < a.T * TOPK; u += 32) {
-                        const int e2 = a.topk_ids[u];
-                        pre += e2 >= 0 && e2 / EL == e / EL && e2 % EL < e % EL;
+                        const int e2 = ids[u];  // a lower expert of the same rank
+                        pre += e2 >= e - e % EL && e2 < e;
                     }
 #pragma unroll
                     for (int o = 16; o; o >>= 1) pre += __shfl_xor_sync(0xffffffffu, pre, o);
@@ -1177,9 +1274,21 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
         } else {
 #if SM120_FP4_GIN_DEVICE
             const int n = s_ncopy[d];
-            if (n > 0)
-                gin_put(a, d, a.gin.off_rrow + size_t(a.rank) * TCAP * TOPK * pool_rx(H),
-                        a.gin.st_row + size_t(d) * TCAP * TOPK * pool_rx(H), size_t(n) * pool_rx(H), kSigRows + a.rank, n);
+            const size_t rx = pool_rx(H), r0 = size_t(a.rank) * TCAP * TOPK * rx, s0 = size_t(d) * TCAP * TOPK * rx;
+            if (!chunked(n, W, H)) {
+                if (n > 0) gin_put(a, d, a.gin.off_rrow + r0, a.gin.st_row + s0, size_t(n) * rx, kSigRows + a.rank, n);
+            } else if (n > 0) {  // the counts per expert of d: the route CTA's staged ones (fenced before the dispatch)
+                const int *cnt = a.gin.s_route + (epoch & 1) * W * EL + d * EL;
+                int p = 0;
+                for (int c = 0; c < kDispChunks; ++c) {
+                    int rows = 0;
+                    for (int el = chunk_first(c, EL); el < chunk_first(c + 1, EL); ++el) rows += __ldcv(cnt + el);
+                    if (rows > 0)
+                        gin_put(a, d, a.gin.off_rrow + r0 + p * rx, a.gin.st_row + s0 + p * rx, size_t(rows) * rx,
+                                kSigChunk + c * kMaxWorld + a.rank, rows, (a.rank + d) % a.gin.nctx);
+                    p += rows;
+                }
+            }
 #endif
         }
         st_[12] = gtime();
@@ -1228,6 +1337,11 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
     }
     __syncthreads();
     st_[10] = gtime();
+    {  // a GIN source sends its rows in chunks (thread w: source w)
+        int n = 0;
+        for (int el = 0; el < EL && int(threadIdx.x) < W; ++el) n += m.cnt[threadIdx.x][el];
+        s_chunked = __syncthreads_or(int(threadIdx.x) < W && is_gin(a, threadIdx.x) && chunked(n, W, H));
+    }
     {  // this CTA's first item is static: pull this warp's share of its weights and scales into L2 now. The item is
         // FC1 while the queue head lasts; with few tokens the later CTAs start on FC2 items, whose weights then arrive
         // while FC1 runs. Skipped up to 8 tiles, where it only delays the rows wait
@@ -1265,10 +1379,11 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
     st_[11] = gtime();
 
     // ---------------- wait for every source rank's rows
+    // (rows in chunks: those GIN sources' targets are met, their chunks are waited for per FC1 item)
     if (!wait_peers(a, a.peers.recv_flag[a.rank], W, epoch, ctr + kCtrFlag + 1, poller, kSigRows, [&](int w) {
             int n = 0;  // rows from w
             for (int el = 0; el < EL; ++el) n += m.cnt[w][el];
-            return gin_cum(ctr)[kMaxWorld + w] + (unsigned long long)n;
+            return gin_cum(ctr)[kMaxWorld + w] + (unsigned long long)(chunked(n, W, H) ? 0 : n);
         })) {
         atomicExch(ctr + kCtrErr, kErrDispatchWait);
         s_ok = 0;
@@ -1297,8 +1412,28 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
 
         bool first = true;
         while (true) {
-            if (threadIdx.x == 0)
-                s_item = first ? first_item(blockIdx.x, gridDim.x) : int(gridDim.x) + atomicAdd(ctr + kCtrQueue, 1);
+            if (warp == 0) {
+                int it = __shfl_sync(0xffffffffu, lane == 0 ? (first ? first_item(blockIdx.x, gridDim.x)
+                                                                     : int(gridDim.x) + atomicAdd(ctr + kCtrQueue, 1))
+                                                            : 0, 0);
+#if SM120_FP4_GIN_DEVICE
+                // an FC1 item waits here, at the claim, for its expert's chunk from the GIN sources that send in chunks
+                // (a wait in the item's body costs the GEMM loop ~15 % at 1 token per rank, even when not taken)
+                if (s_chunked && it < n1 + n2) {
+                    const int r = gate_item(a, m, it, nblk1, nblk2, s_rdy, lane);
+                    if (lane == 0) {
+                        if (r < 0) {
+                            atomicExch(ctr + kCtrErr, kErrDispatchWait);
+                            s_ok = 0;
+                            it = n1 + n2;
+                        } else {
+                            s_rdy = r;
+                        }
+                    }
+                }
+#endif
+                if (lane == 0) s_item = it;
+            }
             first = false;
             __syncthreads();
             const int item = s_item;
@@ -1329,7 +1464,6 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
                 if (!st_[14]) st_[14] = gtime();
                 if (!s_ok) goto exit_kernel;
             }
-
             float acc[kNbPerWarp][NT][4];
             const uint32_t *xr[NT], *xs[NT];
             const int nb0 = (rb * kRowsPerItem) / 16 + warp * kNbPerWarp;
@@ -1530,6 +1664,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) sm120_fp4_mega_moe_kernel(Args
             }
             __syncthreads();
         }
+        if (!s_ok) goto exit_kernel;
         st_[3] = gtime();
         if (n2 == 0 && blockIdx.x == 0 && threadIdx.x < W && !is_gin(a, threadIdx.x))  // no work: still release
             st_release_sys(a.peers.comb_flag[threadIdx.x] + a.rank, epoch);
@@ -1595,10 +1730,15 @@ exit_kernel:
                 if (is_gin(a, w)) {
                     int rows = 0;
                     for (int el = 0; el < EL; ++el) rows += m.cnt[w][el];
+                    const bool ch = chunked(rows, W, H);
                     gin_cum(ctr)[w] += 1;
-                    gin_cum(ctr)[kMaxWorld + w] += rows;
+                    gin_cum(ctr)[kMaxWorld + w] += ch ? 0 : rows;
                     gin_cum(ctr)[2 * kMaxWorld + w] += s_ncopy[w];
+                    for (int c = 0; c < kDispChunks && ch; ++c)
+                        for (int el = chunk_first(c, EL); el < chunk_first(c + 1, EL); ++el)
+                            gin_cum(ctr)[(3 + c) * kMaxWorld + w] += m.cnt[w][el];
                 }
+            ctr[kCtrRdy] = 0;
             if (a.gin.mask)
                 for (int u = 0; u < m.tiles_prefix[EL]; ++u) ctr[kCtrTile + u] = 0;
 #endif

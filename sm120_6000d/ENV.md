@@ -27,7 +27,7 @@ transport's queue pairs use it, not the port's global traffic class.
 
 Launcher: [`bench/run_ep16.sh`](bench/run_ep16.sh), started on both hosts at once. The transport section's EP16 numbers:
 .3 + .1, node rank 0 on .3 (`MASTER=10.6.142.3`, port 29651; checked again 2026-11-12 with `NCCL_DEBUG=INFO`, MXFP4
-small EP16 `'lsa_where_reachable'`: PASS). The Results section's EP16 tables (2026-11-25): .1 + .6, node rank 0 on .1,
+small EP16 `'lsa_where_reachable'`: PASS). The Results section's EP16 tables (last measured 2026-12-03): .1 + .6, node rank 0 on .1,
 the same setup plus `NCCL_IB_TC=96`; the QoS rows below checked on both (`mlnx_qos -i <netdev>` on every card, and
 `cat /sys/class/infiniband/mlx5_*/tc/1/traffic_class`).
 
