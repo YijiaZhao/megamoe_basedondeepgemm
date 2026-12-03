@@ -59,7 +59,7 @@ decides which pairs can use P2P and the times on one host do not carry over to t
 | `nvidia-smi topo -m`: pair / same socket / other socket | PIX / NODE / SYS | PXB / NODE / SYS |
 | NIC ports up | 4 x 400 Gb/s (one port per ConnectX-8) | 8 x 400 Gb/s (both ports) |
 | Transport this kernel is measured with | `'p2p'`: every pair over P2P | `'lsa_where_reachable'`: the 3 same-socket peers over P2P, the 4 others over the NIC |
-| Tables measured on it | the EP8 tables "on 10.6.142.20"; [vs gc-moe](#vs-gc-moe) (first part); README's RTX 6000D rows | the EP8 timing tables (.6), the EP16 tables (.1 + .6), vs gc-moe's second part (.6), correctness and `stress` (.1 / .6) |
+| Tables measured on it | the EP8 tables "on 10.6.142.20"; [vs gc-moe](#vs-gc-moe) (first part); README's RTX 6000D rows | the [R6KD-CX8aaS](#r6kd-cx8aas-hosts-ep8--ep16--ep32) timing tables (EP8 on .6, EP16 on .1 + .6), vs gc-moe's second part (.6), correctness and `stress` (.1 / .6) |
 
 P2P write bandwidth with SM stores (16 B per thread, the way the kernel pushes rows), 64 MB per destination, GB/s (per
 source GPU), [`bench/p2pbw.cu`](../sm120_6000d/bench/p2pbw.cu) (`nvcc -O3 -gencode=arch=compute_120a,code=sm_120a
@@ -82,7 +82,7 @@ another root port at the same time drops to 1.5-2 GB/s; an all-to-all over every
 does, gets 0.8 GB/s per GPU. Hence the transport table there: P2P only within a socket, the other socket over the NIC.
 On R6KD-BRCM every pair can go over P2P at once.
 
-The EP32 table ([EP32](#ep32-four-hosts-and-its-ep8--ep16-counterparts)) is from four further hosts of the CX8 kind (HLJ GPU043-046).
+The EP32 columns of the [R6KD-CX8aaS](#r6kd-cx8aas-hosts-ep8--ep16--ep32) tables and the [EP32](#ep32-four-hosts-and-its-ep8--ep16-counterparts) section are from four further hosts of the CX8 kind (HLJ GPU043-046).
 
 ## Results (8x RTX 6000D)
 
@@ -108,224 +108,159 @@ mismatching outputs, 0 kernel error words.
 
 ### Timing
 
-Every number below is from `tests/test_mega_moe_sm120_fp4.py bench <fmt> <M...> lsa_where_reachable` (`p2p` on 10.6.142.20) with
-`BENCH_SHAPE=<shape>`:
+Every number below is from `tests/test_mega_moe_sm120_fp4.py bench <fmt> <M...> <transport>` with
+`BENCH_SHAPE=<shape>`, µs per MoE layer (dispatch, both GEMMs, combine; the routing top-k is the caller's and not
+included), the slowest rank's value: every rank's median, then the maximum over the ranks (the layer waits for it).
 
 * One call per point, captured in a CUDA graph. Before each replay 256 MB are written (cold L2: in serving other layers
   run between two calls of one layer), `torch.cuda.synchronize()`, then `dist.barrier()`; CUDA events around the replay
-  on each rank. 32 replays, the median of the last 30; three such passes, the median of the three. The tables give GPU
-  0's value, µs per MoE layer (dispatch, both GEMMs, combine; the routing top-k is the caller's and not included).
+  on each rank. 32 replays, the median of the last 30; three such passes, the median of the three.
 * Balanced routing, weight 1/top-k: copy s of global token g goes to rank s * world / top-k + g % (world / top-k)
-  ((g * top-k + s) % world when top-k does not divide the world), each rank hands the copies it receives, in (g, s) order, to its local experts in turn. Random
-  E2M1 weight bytes with fixed scales (UE8M0 124 / E4M3 0x38). Global M = tokens over all ranks; tokens / rank = M / ranks; tokens / expert = tokens / rank * top-k * ranks / experts:
-  every expert gets exactly that many (± 1 where it does not divide).
-* Host: every EP8 table below on 10.6.142.6 (R6KD-CX8aaS: 8x RTX 6000D, GPUs in pairs behind a ConnectX-8's PCIe
-  switch, 4 ConnectX-8 / 8 ports), driver 580, GPU clocks locked with `nvidia-smi -lgc 2430,2430` (the cards hold
-  2302-2362 MHz under it), container
-  `rhrh1234/glm53-dynamo:pd-cu130-rdma-flexible-20261114` with NCCL 2.32.3 preloaded ([NCCL version](#nccl-version);
-  the EP16 and EP32 tables use the same container), `NCCL_IB_HCA` unset: NCCL maps the 3 peers of a rank's own CPU
-  socket, so `'lsa_where_reachable'` sends to those over P2P and to the other 4 over the NIC (GIN). `NCCL_IB_TC=96`
-  (the ports' lossless class, [`ENV.md`](../sm120_6000d/ENV.md)).
+  ((g * top-k + s) % world when top-k does not divide the world), each rank hands the copies it receives, in (g, s)
+  order, to its local experts in turn: every expert gets tokens per rank * top-k * ranks / experts tokens (± 1). Random
+  E2M1 weight bytes with fixed scales (UE8M0 124 / E4M3 0x38). Automatic tile width. Every GPU idle before each run.
 
-GLM-5.3-Flash (H 4096, I 2048, 256 experts, top-8), EP8:
+#### R6KD-BRCM (10.6.142.20), EP8
 
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 0.2 | 169.0 | 170.1 | 168.3 |
-| 2 | 16 | 0.5 | 242.4 | 251.5 | 244.2 |
-| 4 | 32 | 1 | 398.1 | 419.4 | 400.3 |
-| 8 | 64 | 2 | 400.4 | 422.1 | 403.5 |
-| 16 | 128 | 4 | 403.4 | 423.6 | 408.0 |
-| 32 | 256 | 8 | 438.3 | 458.9 | 446.6 |
-| 64 | 512 | 16 | 459.7 | 473.9 | 473.3 |
-| 128 | 1024 | 32 | 508.6 | 530.3 | 542.2 |
-| 192 | 1536 | 48 | 570.4 | 595.4 | 621.9 |
-| 224 | 1792 | 56 | 578.4 | 605.2 | 658.3 |
+Every pair over P2P (`p2p`); container `toklin/vllm-sm120:e10ecb6bd-p3` (its own NCCL), GPU clocks not locked. This
+host's PCIe fabric is the other kind ([Test hosts](#test-hosts)); it is measured at EP8 only.
 
-DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6), EP8:
+GLM-5.3-Flash (H 4096, I 2048, 256 experts, top-8):
 
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 0.1 | 180.1 | 182.9 | 180.5 |
-| 2 | 16 | 0.2 | 248.5 | 256.4 | 252.0 |
-| 4 | 32 | 0.5 | 413.4 | 437.3 | 417.6 |
-| 8 | 64 | 1 | 757.2 | 838.4 | 761.1 |
-| 16 | 128 | 2 | 763.3 | 849.3 | 769.8 |
-| 32 | 256 | 4 | 766.8 | 851.2 | 773.2 |
-| 64 | 512 | 8 | 802.8 | 876.0 | 819.5 |
-| 128 | 1024 | 16 | 831.7 | 903.6 | 859.4 |
-| 192 | 1536 | 24 | 868.7 | 932.2 | 891.0 |
-| 224 | 1792 | 28 | 885.7 | 948.7 | 911.3 |
+| tokens / rank | MXFP4 | NVFP4 | W4A8 |
+|---:|---:|---:|---:|
+| 1 | 119.0 | 124.6 | 120.4 |
+| 2 | 203.3 | 212.8 | 204.1 |
+| 4 | 360.4 | 381.4 | 361.4 |
+| 8 | 363.6 | 387.2 | 364.4 |
+| 16 | 364.4 | 385.0 | 366.5 |
+| 32 | 366.6 | 387.9 | 372.5 |
+| 64 | 379.0 | 403.2 | 408.8 |
+| 128 | 454.3 | 494.8 | 588.7 |
+| 192 | 559.7 | 599.0 | 730.4 |
+| 224 | 592.1 | 628.0 | 782.7 |
 
-DeepSeek-V4-Flash (H 4096, I 2048, 256 experts, top-6), EP8:
+DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6):
 
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 0.2 | 152.6 | 155.2 | 153.8 |
-| 2 | 16 | 0.4 | 200.8 | 205.8 | 202.6 |
-| 4 | 32 | 0.8 | 317.9 | 332.3 | 320.2 |
-| 8 | 64 | 1.5 | 398.3 | 418.1 | 401.5 |
-| 16 | 128 | 3 | 401.3 | 422.2 | 405.2 |
-| 32 | 256 | 6 | 410.6 | 427.4 | 417.2 |
-| 64 | 512 | 12 | 448.8 | 464.8 | 461.9 |
-| 128 | 1024 | 24 | 476.2 | 492.0 | 489.6 |
-| 192 | 1536 | 36 | 534.6 | 561.1 | 576.3 |
-| 224 | 1792 | 42 | 545.6 | 571.8 | 597.3 |
+| tokens / rank | MXFP4 | NVFP4 | W4A8 |
+|---:|---:|---:|---:|
+| 1 | 128.4 | 133.9 | 129.2 |
+| 2 | 209.1 | 218.2 | 209.4 |
+| 4 | 377.7 | 400.1 | 378.0 |
+| 8 | 729.1 | 814.7 | 734.6 |
+| 16 | 724.3 | 818.4 | 727.8 |
+| 32 | 724.0 | 813.7 | 728.8 |
+| 64 | 733.4 | 811.1 | 741.4 |
+| 128 | 753.8 | 832.4 | 807.0 |
+| 192 | 796.4 | 868.5 | 881.0 |
+| 224 | 833.2 | 890.5 | 919.9 |
 
-README shape (H 3840, I 1280, 384 experts, top-8), EP8:
+DeepSeek-V4-Flash (H 4096, I 2048, 256 experts, top-6):
 
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 0.2 | 135.6 | 144.4 | 139.6 |
-| 2 | 16 | 0.3 | 179.4 | 186.9 | 182.0 |
-| 4 | 32 | 0.7 | 266.1 | 278.8 | 270.9 |
-| 8 | 64 | 1.3 | 361.8 | 379.2 | 365.8 |
-| 16 | 128 | 2.7 | 363.2 | 382.4 | 371.1 |
-| 32 | 256 | 5.3 | 371.5 | 385.6 | 376.8 |
-| 64 | 512 | 10.7 | 427.4 | 445.9 | 449.7 |
-| 128 | 1024 | 21.3 | 461.2 | 487.5 | 502.8 |
-| 192 | 1536 | 32 | 507.6 | 528.1 | 553.2 |
-| 224 | 1792 | 37.3 | 532.8 | 553.7 | 624.9 |
+| tokens / rank | MXFP4 | NVFP4 | W4A8 |
+|---:|---:|---:|---:|
+| 1 | 102.3 | 105.8 | 103.2 |
+| 2 | 160.0 | 167.4 | 160.5 |
+| 4 | 279.9 | 294.6 | 280.3 |
+| 8 | 361.6 | 382.0 | 362.3 |
+| 16 | 364.1 | 385.1 | 365.0 |
+| 32 | 365.4 | 385.3 | 366.8 |
+| 64 | 370.8 | 393.0 | 384.7 |
+| 128 | 403.9 | 429.1 | 437.2 |
+| 192 | 496.3 | 533.9 | 594.1 |
+| 224 | 514.9 | 553.7 | 624.3 |
+
+README shape (H 3840, I 1280, 384 experts, top-8):
+
+| tokens / rank | MXFP4 | NVFP4 | W4A8 |
+|---:|---:|---:|---:|
+| 1 | 88.7 | 91.4 | 88.9 |
+| 2 | 136.7 | 142.2 | 137.4 |
+| 4 | 228.1 | 239.5 | 229.2 |
+| 8 | 322.9 | 339.9 | 323.4 |
+| 16 | 325.1 | 342.2 | 326.9 |
+| 32 | 327.5 | 345.3 | 330.9 |
+| 64 | 343.9 | 367.2 | 375.9 |
+| 128 | 388.8 | 420.7 | 496.0 |
+| 192 | 470.6 | 496.5 | 618.3 |
+| 224 | 538.8 | 544.5 | 689.1 |
+
+#### R6KD-CX8aaS hosts, EP8 / EP16 / EP32
+
+The same 8x RTX 6000D host type throughout (GPUs in pairs behind a ConnectX-8's PCIe switch, 4 ConnectX-8 / 8 ports
+of 400 Gb/s): EP8 on 10.6.142.6, EP16 on 10.6.142.1 (node rank 0) + 10.6.142.6, EP32 on four HLJ hosts (GPU043-046).
+`'lsa_where_reachable'`: the 3 peers of a rank's own CPU socket over P2P, every other rank over the NIC (GIN;
+`NCCL_IB_HCA` unset). Container `rhrh1234/glm53-dynamo:pd-cu130-rdma-flexible-20261114` with NCCL 2.32.3 preloaded
+([NCCL version](#nccl-version)), `NCCL_IB_TC` the ports' lossless class (96 on .1 / .6, 160 on the HLJ hosts;
+[`ENV.md`](../sm120_6000d/ENV.md)), GPU clocks locked with `nvidia-smi -lgc 2430,2430` (the cards hold 2302-2362 MHz
+under it). 17-32 ranks run the `'_w32'` build.
+
+GLM-5.3-Flash (H 4096, I 2048, 256 experts, top-8):
+
+| tokens / rank | MXFP4 EP8 | MXFP4 EP16 | MXFP4 EP32 | NVFP4 EP8 | NVFP4 EP16 | NVFP4 EP32 | W4A8 EP8 | W4A8 EP16 | W4A8 EP32 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 169.0 | 180.1 | 187.9 | 170.1 | 186.0 | 191.8 | 168.3 | 181.5 | 186.5 |
+| 2 | 249.1 | 253.6 | 198.4 | 257.8 | 263.8 | 201.5 | 251.3 | 257.2 | 197.2 |
+| 4 | 414.6 | 259.1 | 196.2 | 435.3 | 268.2 | 199.2 | 416.7 | 261.7 | 196.4 |
+| 8 | 425.6 | 275.6 | 205.1 | 447.6 | 285.5 | 208.5 | 429.2 | 279.4 | 205.3 |
+| 16 | 435.8 | 297.6 | 223.3 | 454.0 | 306.0 | 228.9 | 439.9 | 300.7 | 221.4 |
+| 32 | 440.5 | 314.0 | 255.9 | 458.9 | 322.8 | 260.4 | 449.5 | 325.4 | 264.1 |
+| 64 | 459.7 | 334.0 | 305.8 | 478.3 | 345.0 | 309.7 | 474.1 | 369.6 | 341.4 |
+| 128 | 509.6 | 405.4 | 415.0 | 533.8 | 416.3 | 422.8 | 548.1 | 430.0 | 470.0 |
+| 192 | 570.4 | 524.9 | 556.6 | 595.5 | 540.7 | 573.4 | 631.6 | 588.1 | 609.4 |
+| 224 | 582.5 | 544.3 | 605.3 | 605.4 | 564.6 | 612.1 | 670.1 | 627.4 | 697.1 |
+
+DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6):
+
+| tokens / rank | MXFP4 EP8 | MXFP4 EP16 | MXFP4 EP32 | NVFP4 EP8 | NVFP4 EP16 | NVFP4 EP32 | W4A8 EP8 | W4A8 EP16 | W4A8 EP32 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 180.1 | 192.7 | 197.3 | 182.9 | 194.9 | 201.7 | 180.5 | 192.6 | 205.4 |
+| 2 | 258.1 | 269.8 | 275.5 | 268.6 | 280.6 | 286.2 | 261.2 | 273.6 | 278.9 |
+| 4 | 427.2 | 433.0 | 276.7 | 451.6 | 457.5 | 289.5 | 431.6 | 437.1 | 280.9 |
+| 8 | 775.0 | 441.6 | 270.6 | 857.4 | 464.3 | 282.0 | 781.9 | 445.0 | 275.2 |
+| 16 | 788.6 | 464.1 | 290.7 | 868.3 | 484.0 | 302.1 | 792.7 | 466.5 | 296.2 |
+| 32 | 791.0 | 477.6 | 324.9 | 874.4 | 497.4 | 335.7 | 797.6 | 485.7 | 328.5 |
+| 64 | 802.8 | 502.5 | 357.5 | 876.0 | 524.2 | 368.9 | 819.5 | 511.8 | 389.0 |
+| 128 | 833.6 | 547.7 | 436.0 | 903.6 | 573.4 | 446.8 | 859.4 | 552.0 | 489.9 |
+| 192 | 870.1 | 595.6 | 575.2 | 934.6 | 616.0 | 589.0 | 894.3 | 642.5 | 643.3 |
+| 224 | 887.2 | 612.4 | 613.8 | 948.7 | 636.3 | 634.0 | 911.3 | 677.1 | 689.7 |
+
+DeepSeek-V4-Flash (H 4096, I 2048, 256 experts, top-6):
+
+| tokens / rank | MXFP4 EP8 | MXFP4 EP16 | MXFP4 EP32 | NVFP4 EP8 | NVFP4 EP16 | NVFP4 EP32 | W4A8 EP8 | W4A8 EP16 | W4A8 EP32 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 152.6 | 164.6 | 168.8 | 155.2 | 167.3 | 172.3 | 156.4 | 166.4 | 171.3 |
+| 2 | 211.0 | 218.2 | 194.5 | 215.9 | 225.4 | 199.3 | 211.9 | 220.6 | 195.3 |
+| 4 | 330.9 | 263.8 | 197.8 | 344.7 | 274.4 | 203.1 | 333.5 | 266.3 | 198.8 |
+| 8 | 418.0 | 266.9 | 201.4 | 439.0 | 277.4 | 206.1 | 420.9 | 270.1 | 203.7 |
+| 16 | 432.0 | 281.3 | 215.7 | 450.8 | 290.2 | 220.3 | 436.2 | 285.0 | 210.8 |
+| 32 | 439.6 | 306.4 | 237.9 | 454.9 | 316.3 | 241.9 | 445.8 | 310.5 | 237.8 |
+| 64 | 450.2 | 324.3 | 281.8 | 467.1 | 331.7 | 286.4 | 461.9 | 341.3 | 306.0 |
+| 128 | 476.2 | 373.0 | 361.6 | 492.4 | 383.0 | 363.1 | 490.8 | 401.0 | 428.5 |
+| 192 | 534.6 | 487.2 | 448.7 | 561.4 | 510.4 | 464.8 | 577.0 | 549.0 | 550.6 |
+| 224 | 546.3 | 497.4 | 490.8 | 571.8 | 517.0 | 497.1 | 603.2 | 564.8 | 556.8 |
+
+README shape (H 3840, I 1280, 384 experts, top-8):
+
+| tokens / rank | MXFP4 EP8 | MXFP4 EP16 | MXFP4 EP32 | NVFP4 EP8 | NVFP4 EP16 | NVFP4 EP32 | W4A8 EP8 | W4A8 EP16 | W4A8 EP32 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 135.6 | 149.1 | 154.2 | 144.4 | 149.9 | 156.8 | 139.6 | 150.7 | 156.8 |
+| 2 | 185.4 | 190.6 | 182.2 | 193.8 | 199.0 | 187.2 | 191.4 | 194.3 | 183.2 |
+| 4 | 283.1 | 243.2 | 180.9 | 296.0 | 253.2 | 186.5 | 286.2 | 246.7 | 185.3 |
+| 8 | 388.0 | 253.9 | 189.0 | 407.8 | 265.0 | 195.0 | 393.4 | 256.9 | 192.6 |
+| 16 | 408.7 | 272.1 | 201.7 | 427.2 | 283.0 | 207.2 | 414.5 | 278.3 | 208.9 |
+| 32 | 414.1 | 291.6 | 234.4 | 431.6 | 302.1 | 237.4 | 421.1 | 301.2 | 236.8 |
+| 64 | 427.7 | 311.1 | 280.2 | 448.0 | 323.4 | 283.6 | 449.7 | 343.2 | 310.8 |
+| 128 | 462.6 | 365.1 | 374.8 | 487.5 | 378.4 | 378.5 | 503.4 | 400.2 | 421.1 |
+| 192 | 507.6 | 430.0 | 472.8 | 528.1 | 434.8 | 474.8 | 553.2 | 491.2 | 515.5 |
+| 224 | 560.5 | 508.8 | 557.1 | 574.3 | 514.8 | 565.4 | 640.0 | 564.7 | 592.6 |
 
 At 2-64 tokens per rank the call is the read of the active experts' weights from DRAM plus the routing / row / combine
 round trips between the ranks.
 
-EP8 on R6KD-BRCM (10.6.142.20), the other PCIe fabric ([Test hosts](#test-hosts)): `bench <fmt> <M...> p2p`, every pair
-over P2P, otherwise as above except the container (`toklin/vllm-sm120:e10ecb6bd-p3`, its own NCCL) and the GPU clocks
-(not locked). This host has no second host to pair with, so it has no EP16 tables.
-
-GLM-5.3-Flash (H 4096, I 2048, 256 experts, top-8), EP8 on 10.6.142.20:
-
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 0.2 | 119.0 | 124.4 | 120.2 |
-| 2 | 16 | 0.5 | 203.3 | 212.6 | 204.1 |
-| 4 | 32 | 1 | 360.1 | 381.4 | 361.0 |
-| 8 | 64 | 2 | 363.6 | 386.8 | 364.0 |
-| 16 | 128 | 4 | 364.1 | 384.6 | 366.2 |
-| 32 | 256 | 8 | 366.6 | 387.7 | 372.3 |
-| 64 | 512 | 16 | 378.9 | 402.3 | 408.8 |
-| 128 | 1024 | 32 | 454.3 | 494.8 | 588.7 |
-| 192 | 1536 | 48 | 559.7 | 599.0 | 730.1 |
-| 224 | 1792 | 56 | 591.3 | 627.8 | 781.8 |
-
-DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6), EP8 on 10.6.142.20:
-
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 0.1 | 127.8 | 133.2 | 129.2 |
-| 2 | 16 | 0.2 | 209.1 | 218.2 | 209.4 |
-| 4 | 32 | 0.5 | 377.5 | 399.9 | 377.9 |
-| 8 | 64 | 1 | 729.1 | 814.7 | 734.6 |
-| 16 | 128 | 2 | 724.1 | 818.0 | 727.7 |
-| 32 | 256 | 4 | 724.0 | 813.5 | 728.8 |
-| 64 | 512 | 8 | 732.9 | 810.5 | 741.4 |
-| 128 | 1024 | 16 | 753.7 | 831.6 | 807.0 |
-| 192 | 1536 | 24 | 795.7 | 867.3 | 878.9 |
-| 224 | 1792 | 28 | 831.5 | 890.0 | 919.2 |
-
-DeepSeek-V4-Flash (H 4096, I 2048, 256 experts, top-6), EP8 on 10.6.142.20:
-
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 0.2 | 102.3 | 105.5 | 102.7 |
-| 2 | 16 | 0.4 | 160.0 | 167.3 | 160.3 |
-| 4 | 32 | 0.8 | 279.9 | 294.6 | 280.0 |
-| 8 | 64 | 1.5 | 361.6 | 381.7 | 362.0 |
-| 16 | 128 | 3 | 364.0 | 385.1 | 365.0 |
-| 32 | 256 | 6 | 365.2 | 384.9 | 366.6 |
-| 64 | 512 | 12 | 370.8 | 393.0 | 384.4 |
-| 128 | 1024 | 24 | 403.1 | 427.5 | 436.9 |
-| 192 | 1536 | 36 | 493.2 | 530.9 | 590.0 |
-| 224 | 1792 | 42 | 511.8 | 552.2 | 624.3 |
-
-README shape (H 3840, I 1280, 384 experts, top-8), EP8 on 10.6.142.20:
-
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8 | 0.2 | 88.4 | 91.4 | 88.6 |
-| 2 | 16 | 0.3 | 136.3 | 141.5 | 137.4 |
-| 4 | 32 | 0.7 | 228.1 | 239.5 | 229.2 |
-| 8 | 64 | 1.3 | 322.7 | 339.8 | 323.2 |
-| 16 | 128 | 2.7 | 325.1 | 342.0 | 326.8 |
-| 32 | 256 | 5.3 | 327.5 | 344.9 | 330.7 |
-| 64 | 512 | 10.7 | 343.9 | 367.2 | 375.9 |
-| 128 | 1024 | 21.3 | 386.4 | 416.7 | 491.8 |
-| 192 | 1536 | 32 | 470.6 | 496.5 | 618.3 |
-| 224 | 1792 | 37.3 | 538.3 | 544.5 | 689.1 |
-
-EP16, two hosts (10.6.142.1 node rank 0 + 10.6.142.6, 16 ranks): `tests/test_mega_moe_sm120_fp4.py bench` as above,
-launched like `bench/run_ep16.sh` (same docker flags, `NCCL_IB_TC=96`, `NCCL_IB_HCA` unset: each rank reaches the 3 GPUs of its own socket
-over P2P, the other 12 over the NIC; container `rhrh1234/glm53-dynamo:pd-cu130-rdma-flexible-20261114` on both with NCCL
-2.32.3 preloaded: `PYTHONPATH` / `LD_PRELOAD`, [NCCL version](#nccl-version)), GPU clocks locked with `nvidia-smi -lgc
-2430,2430` (the cards hold 2302-2362 MHz under it), every one of the 16 GPUs idle before each run. The
-values are the slowest rank's (every rank's median as above, then the maximum over the 16 ranks); the layer waits for it.
-
-GLM-5.3-Flash (H 4096, I 2048, 256 experts, top-8), EP16:
-
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 16 | 0.5 | 180.1 | 186.0 | 181.5 |
-| 2 | 32 | 1 | 253.6 | 263.8 | 257.2 |
-| 4 | 64 | 2 | 259.1 | 268.2 | 261.7 |
-| 8 | 128 | 4 | 275.6 | 285.5 | 279.4 |
-| 16 | 256 | 8 | 297.6 | 306.0 | 300.7 |
-| 32 | 512 | 16 | 314.0 | 322.8 | 325.4 |
-| 64 | 1024 | 32 | 334.0 | 345.0 | 369.6 |
-| 128 | 2048 | 64 | 405.4 | 416.3 | 430.0 |
-| 192 | 3072 | 96 | 524.9 | 540.7 | 588.1 |
-| 224 | 3584 | 112 | 544.3 | 564.6 | 627.4 |
-
-DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6), EP16:
-
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 16 | 0.2 | 192.7 | 194.9 | 192.6 |
-| 2 | 32 | 0.5 | 269.8 | 280.6 | 273.6 |
-| 4 | 64 | 1 | 433.0 | 457.5 | 437.1 |
-| 8 | 128 | 2 | 441.6 | 464.3 | 445.0 |
-| 16 | 256 | 4 | 464.1 | 484.0 | 466.5 |
-| 32 | 512 | 8 | 477.6 | 497.4 | 485.7 |
-| 64 | 1024 | 16 | 502.5 | 524.2 | 511.8 |
-| 128 | 2048 | 32 | 547.7 | 573.4 | 552.0 |
-| 192 | 3072 | 48 | 595.6 | 616.0 | 642.5 |
-| 224 | 3584 | 56 | 612.4 | 636.3 | 677.1 |
-
-DeepSeek-V4-Flash (H 4096, I 2048, 256 experts, top-6), EP16:
-
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 16 | 0.4 | 164.6 | 167.3 | 166.4 |
-| 2 | 32 | 0.8 | 218.2 | 225.4 | 220.6 |
-| 4 | 64 | 1.5 | 263.8 | 274.4 | 266.3 |
-| 8 | 128 | 3 | 266.9 | 277.4 | 270.1 |
-| 16 | 256 | 6 | 281.3 | 290.2 | 285.0 |
-| 32 | 512 | 12 | 306.4 | 316.3 | 310.5 |
-| 64 | 1024 | 24 | 324.3 | 331.7 | 341.3 |
-| 128 | 2048 | 48 | 373.0 | 383.0 | 401.0 |
-| 192 | 3072 | 72 | 487.2 | 510.4 | 549.0 |
-| 224 | 3584 | 84 | 497.4 | 517.0 | 564.8 |
-
-README shape (H 3840, I 1280, 384 experts, top-8), EP16:
-
-| tokens / rank | global M | tokens / expert | MXFP4 | NVFP4 | W4A8 |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 16 | 0.3 | 149.1 | 149.9 | 150.7 |
-| 2 | 32 | 0.7 | 190.6 | 199.0 | 194.3 |
-| 4 | 64 | 1.3 | 243.2 | 253.2 | 246.7 |
-| 8 | 128 | 2.7 | 253.9 | 265.0 | 256.9 |
-| 16 | 256 | 5.3 | 272.1 | 283.0 | 278.3 |
-| 32 | 512 | 10.7 | 291.6 | 302.1 | 301.2 |
-| 64 | 1024 | 21.3 | 311.1 | 323.4 | 343.2 |
-| 128 | 2048 | 42.7 | 365.1 | 378.4 | 400.2 |
-| 192 | 3072 | 64 | 430.0 | 434.8 | 491.2 |
-| 224 | 3584 | 74.7 | 508.8 | 514.8 | 564.7 |
-
-At 4-32 tokens per rank the slowest rank is up to 13 % behind GPU 0.
-
-`NCCL_IB_TC=96` matters here: unset, the NIC transport's RDMA leaves on priority 0, which is lossy on these ports
-([`ENV.md`](../sm120_6000d/ENV.md)); the 32 / 64-token items' FC2 partials (up to 64 rows per put) overflow its receive buffer at
-EP16, and the ranks waiting on the dropped data fall behind by milliseconds.
+`NCCL_IB_TC` matters beyond one host: unset, the NIC transport's RDMA leaves on priority 0, which is lossy on these
+ports ([`ENV.md`](../sm120_6000d/ENV.md)); the 32 / 64-token items' FC2 partials (up to 64 rows per put) overflow its
+receive buffer, and the ranks waiting on the dropped data fall behind by milliseconds.
 
 #### EP32 (four hosts) and its EP8 / EP16 counterparts
 

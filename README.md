@@ -359,6 +359,20 @@ at most 128 tokens per local expert**; above that, use a grouped-GEMM MoE. This 
 (256 MB written before each replay), W4A8 at H3840: 56.7 / 68.1 / 88.6 / 137.4 µs at M2 / 4 / 8 / 16; all formats, method and
 correctness: [docs/SM120_MEGAMOE_RESULTS.md](docs/SM120_MEGAMOE_RESULTS.md); environment variables: [sm120_6000d/ENV.md](sm120_6000d/ENV.md).
 
+Beyond one host, on the R6KD-CX8aaS hosts (EP8 on one host, EP16 on two, EP32 on four; `'lsa_where_reachable'`, GPU clocks
+locked at 2430 MHz, slowest rank), this README's shape (H3840), µs per layer:
+
+| tokens / rank | W4A8 EP8 | W4A8 EP16 | W4A8 EP32 | MXFP4 EP8 | MXFP4 EP16 | MXFP4 EP32 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 139.6 | 150.7 | 156.8 | 135.6 | 149.1 | 154.2 |
+| 16 | 414.5 | 278.3 | 208.9 | 408.7 | 272.1 | 201.7 |
+| 64 | 449.7 | 343.2 | 310.8 | 427.7 | 311.1 | 280.2 |
+| 128 | 503.4 | 400.2 | 421.1 | 462.6 | 365.1 | 374.8 |
+| 224 | 640.0 | 564.7 | 592.6 | 560.5 | 508.8 | 557.1 |
+
+Every point (1-224 tokens per rank), NVFP4 and the other three shapes:
+[docs/SM120_MEGAMOE_RESULTS.md](docs/SM120_MEGAMOE_RESULTS.md#r6kd-cx8aas-hosts-ep8--ep16--ep32).
+
 ## Relevant source files
 
 ```text
