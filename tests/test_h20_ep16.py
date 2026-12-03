@@ -166,6 +166,10 @@ def main():
     p.add_argument("--activation-clamp", type=float, default=10.0)
     p.add_argument("--seeds", type=int, default=2)
     p.add_argument("--iters", type=int, default=30)
+    p.add_argument("--bf16-in", action="store_true", help="v2 QoQ EP8: bf16 input, quantised inside the launch")
+    p.add_argument("--layers", type=int, default=1,
+                   help="v2: time one graph of this many back-to-back launches, each with its own weight copy and no L2 "
+                        "flush (steady state); reports the replay time / layers")
     p.add_argument("--skip-verify", action="store_true")
     p.add_argument("--skip-bench", action="store_true")
     p.add_argument("--overlap", action="store_true", help="EP16: own-row kernel runs during the dispatch exchange")
@@ -231,14 +235,13 @@ def main():
     del idx_seen
     gin = args.transport == "gin"
     if args.mode == "ep16" and args.impl == "v2":
-        from deep_gemm.mega.h20_v2 import H20V2EP16, mxfp4_mega_moe_h20_v2
-        assert not qoq, "v2: MXFP4 only"
-        ep = H20V2EP16(world_group, node_group, args.experts, t, topk, H, I)
+        from deep_gemm.mega.h20_v2 import H20V2EP16, mxfp4_mega_moe_h20_v2, qoq_mega_moe_h20_v2
+        ep = H20V2EP16(world_group, node_group, args.experts, t, topk, H, I, quant=args.quant)
         v2_buffer = ep.buffer
+        v2_fn = qoq_mega_moe_h20_v2 if qoq else mxfp4_mega_moe_h20_v2
 
-        def forward(y, xq, xs):
-            mxfp4_mega_moe_h20_v2(y, xq, xs, topk_idx, topk_w, *weights, v2_buffer,
-                                  activation_clamp=args.activation_clamp)
+        def forward(y, xq, xs, w=weights):
+            v2_fn(y, xq, xs, topk_idx, topk_w, *w, v2_buffer, activation_clamp=args.activation_clamp)
 
         node_kernel_only = forward
     elif args.mode == "ep16":
@@ -277,13 +280,14 @@ def main():
             def node_kernel_only(y, xq, xs):
                 kernel(ep.y_node, *weights, ep.buffer, activation_clamp=args.activation_clamp)
     elif args.impl == "v2":
-        from deep_gemm.mega.h20_v2 import H20V2Buffer, mxfp4_mega_moe_h20_v2
-        assert not qoq, "v2: MXFP4 only"
-        v2_buffer = H20V2Buffer(node_group, args.experts, t, topk, H, I)
+        from deep_gemm.mega.h20_v2 import H20V2Buffer, mxfp4_mega_moe_h20_v2, qoq_mega_moe_h20_v2
+        v2_buffer = H20V2Buffer(node_group, args.experts, t, topk, H, I, quant=args.quant)
+        v2_fn = qoq_mega_moe_h20_v2 if qoq else mxfp4_mega_moe_h20_v2
 
-        def forward(y, xq, xs):
-            mxfp4_mega_moe_h20_v2(y, xq, xs, topk_idx, topk_w, *weights, v2_buffer,
-                                  activation_clamp=args.activation_clamp)
+        def forward(y, xq, xs, w=weights):
+            if args.bf16_in:
+                xq, xs = x_in["bf"], None
+            v2_fn(y, xq, xs, topk_idx, topk_w, *w, v2_buffer, activation_clamp=args.activation_clamp)
 
         node_kernel_only = forward
     else:
@@ -305,12 +309,14 @@ def main():
         return (xq.float().view(t, H // 128, 128) * xs.float().unsqueeze(-1)).view(t, H)
 
     y = torch.zeros(t, H, device="cuda", dtype=torch.bfloat16)
+    x_in = {}  # --bf16-in: the bf16 rows the launch quantises (the reference quantises the same rows)
     ok = True
     if not args.skip_verify:
         for seed in range(args.seeds):
             torch.manual_seed(1000 + seed * 7919 + rank * 1000003)
             x_bf = torch.randn(t, H, device="cuda", dtype=torch.bfloat16)
             xq, xs = x_quant(x_bf)
+            x_in["bf"] = x_bf
             y.zero_()
             forward(y, xq, xs)
             torch.cuda.synchronize()
@@ -359,9 +365,13 @@ def main():
 
     if not args.skip_bench:
         torch.manual_seed(42 + rank)
-        xq, xs = x_quant(torch.randn(t, H, device="cuda", dtype=torch.bfloat16))
+        x_in["bf"] = torch.randn(t, H, device="cuda", dtype=torch.bfloat16)
+        xq, xs = x_quant(x_in["bf"])
         flush = torch.empty(256 * 1024 * 1024 // 4, dtype=torch.int32, device="cuda")
         align = torch.zeros(1, device="cuda")
+        layers = args.layers if args.impl == "v2" else 1
+        clone = lambda w: tuple(clone(v) for v in w) if isinstance(w, (tuple, list)) else w.clone()  # noqa: E731
+        layer_weights = [weights] + [clone(weights) for _ in range(layers - 1)]
 
         def bench(fn, label):
             s = torch.cuda.Stream()
@@ -369,23 +379,31 @@ def main():
             with torch.cuda.stream(s):
                 for _ in range(3):
                     fn(y, xq, xs)
+                if layers > 1:  # every layer's weights once (the MXFP4 path prepares its tiles on first use)
+                    for w in layer_weights:
+                        fn(y, xq, xs, w)
             torch.cuda.current_stream().wait_stream(s)
             torch.cuda.synchronize()
             dist.barrier()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
-                fn(y, xq, xs)
+                if layers > 1:
+                    for w in layer_weights:
+                        fn(y, xq, xs, w)
+                else:
+                    fn(y, xq, xs)
             torch.cuda.synchronize()
             dist.barrier()
             evs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(args.iters + 3)]
             for a, b in evs:
-                flush.zero_()
+                if layers == 1:
+                    flush.zero_()
                 dist.all_reduce(align)
                 a.record()
                 g.replay()
                 b.record()
             torch.cuda.synchronize()
-            us = torch.tensor(sorted(a.elapsed_time(b) * 1000 for a, b in evs[3:]), device="cuda")
+            us = torch.tensor(sorted(a.elapsed_time(b) * 1000 / layers for a, b in evs[3:]), device="cuda")
             med = us[len(us) // 2].clone()
             med_all = torch.empty(world, device="cuda")
             dist.all_gather_into_tensor(med_all, med.view(1))
@@ -393,7 +411,8 @@ def main():
                 mbu = hit_bytes_total / (world * 4.0e12 * med_all.max().item() * 1e-6)
                 print(f"BENCH mode={args.mode} quant={args.quant} T={t} M={m_global} {label}: "
                       f"rank0_median={med.item():.1f}us max_rank_median={med_all.max().item():.1f}us "
-                      f"min_rank_median={med_all.min().item():.1f}us (iters={args.iters}, cold L2) "
+                      f"min_rank_median={med_all.min().item():.1f}us (iters={args.iters}, "
+                      f"{'cold L2' if layers == 1 else f'per layer of {layers} back-to-back, own weights'}) "
                       f"experts_hit={hit.numel()} weight_MB={hit_bytes_total / 1e6:.0f} "
                       f"MBU={100 * mbu:.1f}% (of {world} x 4.0 TB/s at max_rank)", flush=True)
             del g
@@ -424,7 +443,12 @@ def main():
                 st.zero_()
                 dist.all_reduce(align)
                 torch.cuda.synchronize()
-                mxfp4_mega_moe_h20_v2(y, xq, xs, topk_idx, topk_w, *weights, v2_buffer,
+                if layers > 1:  # steady state: stamps of the middle layer of the back-to-back sequence
+                    for li, w in enumerate(layer_weights):
+                        v2_fn(y, xq, xs, topk_idx, topk_w, *w, v2_buffer, activation_clamp=args.activation_clamp,
+                              stamps=st if li == layers // 2 else None)
+                else:
+                    v2_fn(y, xq, xs, topk_idx, topk_w, *weights, v2_buffer,
                                       activation_clamp=args.activation_clamp, stamps=st)
                 torch.cuda.synchronize()
                 v = st.view(grid, 16).double()

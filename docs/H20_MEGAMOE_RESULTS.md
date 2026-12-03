@@ -102,59 +102,65 @@ Env knobs of this tree (all read once per process; the table above uses the defa
 | `DG_BENCH_FLUSH_L2_BYTES` | 256 MiB | profiling: L2 flush size between replays |
 
 
-## H4096 / I1536 / E640 / top-8, EP8 and two-node EP16 (2026-11-25)
+## H4096 / I1536 / E640 / top-8, EP8 and two-node EP16 (2026-12-03)
 
-Hidden 4096, intermediate 1536, 640 experts (80 per rank in EP8, 40 per rank in EP16), top-8, MXFP4. EP8: the v2
-kernel (`deep_gemm.mega.h20_v2.mxfp4_mega_moe_h20_v2`, `sm90_fp4_mega_moe_h20_v2.cu`: two independent CTAs per SM,
-each two RS-wgmma warpgroups + a producer warp streaming weight blocks (bulk copy) and token blocks (TMA, 128B swizzle)
-through a 4-stage ring, epoch flags instead of cross-rank barriers). EP16: the same v2 kernel per node over 2T rows (`deep_gemm.mega.h20_v2.H20V2EP16`): it first puts its T rows to the rail
-peer (same local rank on the other node) with one NCCL GIN put and runs the node's 320 experts over its own and the
-peer's rows; the combine sums the peer's rows per 256-column chunk and puts each row back (one GIN signal per row), the
-own rows add the peer's partial once its signal arrives. Global M = tokens before top-k summed over all ranks; the test spreads them evenly
-(`--global-tokens M`: rank r gets rows [M·r/W, M·(r+1)/W)).
+Hidden 4096, intermediate 1536, 640 experts (80 per rank in EP8, 40 per rank in EP16), top-8. One kernel
+(`sm90_fp4_mega_moe_h20_v2.cu`, `deep_gemm.mega.h20_v2`): two independent CTAs per SM, each two RS-wgmma warpgroups + a
+producer warp streaming weight blocks (bulk copy) and token blocks (TMA, 128B swizzle) through a 4-stage ring + an
+epilogue warp; epoch flags instead of cross-rank barriers (every CTA polls the peers' flags itself, routing counts carry
+the epoch). Two weight formats: QoQ (QServe W4A8: uint4 codes, per (row, K128) zero point and integer scale, per-row
+scale; int8 activations with one scale per token; `qoq_mega_moe_h20_v2`) and MXFP4 (E2M1 + E8M0 per 32, FP8 activations
+with K128 scales; `mxfp4_mega_moe_h20_v2`). QoQ EP8 also takes bf16 rows and quantises them per token inside the launch.
+EP16: the same kernel per node over 2T rows (`H20V2EP16`): each rank puts its T rows to its rail peer (same local rank on
+the other node) with one NCCL GIN put and runs the node's 320 experts over its own and the peer's rows; the combine puts
+each peer row's partial sum back.
 
-| Global M (all ranks) | EP8 tokens/rank | EP8 µs | EP8 MBU | GC MoE EP8 µs | EP16 tokens/rank | EP16 µs | EP16 MBU |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 8 | 1 | 77.4 | 30.5% | 91.5 | 0.5 | 99.0 | 11.9% |
-| 16 | 2 | 106.2 | 44.4% | 110.3 | 1 | 114.6 | 20.6% |
-| 24 | 3 | 136.0 | 52.0% | 150.7 | 1.5 | 123.6 | 28.6% |
-| 32 | 4 | 161.1 | 58.6% | 189.8 | 2 | 142.5 | 33.1% |
-| 40 | 5 | 190.8 | 61.8% | 208.3 | 2.5 | 159.6 | 37.0% |
-| 48 | 6 | 223.0 | 63.5% | 238.1 | 3 | 172.3 | 41.1% |
-| 56 | 7 | 251.0 | 65.8% | 268.4 | 3.5 | 181.3 | 45.5% |
-| 64 | 8 | 281.5 | 67.1% | 294.3 | 4 | 195.3 | 48.3% |
-| 72 | 9 | 307.7 | 69.0% | 324.9 | 4.5 | 223.4 | 47.5% |
-| 80 | 10 | 337.2 | 70.0% | 353.2 | 5 | 232.6 | 50.7% |
-| 88 | 11 | 337.3 | 69.9% | 353.5 | 5.5 | 232.4 | 50.8% |
-| 96 | 12 | 337.3 | 69.9% | 352.1 | 6 | 232.4 | 50.8% |
-| 104 | 13 | 337.4 | 69.9% | 374.7 | 6.5 | 234.0 | 50.4% |
-| 112 | 14 | 338.5 | 69.7% | 354.3 | 7 | 233.2 | 50.6% |
-| 120 | 15 | 337.9 | 69.8% | 354.6 | 7.5 | 235.0 | 50.2% |
-| 128 | 16 | 338.1 | 69.8% | 353.3 | 8 | 235.7 | 50.0% |
+EP8, one host (NVLink P2P), µs per layer:
 
-Method (`tests/test_h20_ep16.py --impl v2`): forced-balanced routing, one CUDA graph per call, 256 MiB written before every
-replay (cold L2), CUDA-event span of the replay, median of 30 replays per rank, max over the ranks. Inputs are
-already quantised (FP8 rows + K128 scales, top-k ids / weights) in device tensors; no
-frontend, no input quantisation in the span. EP8: the one v2 kernel launch, NVLink P2P (cudaIpc) only, clocks locked
-at 1830 MHz. EP16: `--transport gin --impl v2`, the one v2 launch per rank with the cross-node exchange inside it
-(NCCL GIN, GDAKI backend), two hosts, clocks locked at 1830 MHz. EP16 rows below 1 token per rank: half of the ranks have 1 row, the others 0. MBU = weight bytes of the experts hit (FP4 payload +
-scales as stored) / (ranks × 4.0 TB/s × time).
+| Global M (all ranks) | Tokens per rank | QoQ (bf16 in) | MXFP4 (FP8 in) |
+|---:|---:|---:|---:|
+| 4 | 0.5 | 41.3 | 48.1 |
+| 8 | 1 | 53.7 | 64.9 |
+| 16 | 2 | 71.3 | 89.3 |
+| 32 | 4 | 118.8 | 144.4 |
+| 64 | 8 | 227.5 | 286.8 |
+| 128 | 16 | 293.6 | 362.6 |
+| 256 | 32 | 298.9 | 366.2 |
+| 384 | 48 | 304.1 | 369.6 |
 
-GC MoE: [Bruce-Lee-LY/gc-moe](https://github.com/Bruce-Lee-LY/gc-moe) `sm90_fp8_fp4_gc_moe` at commit
-[`b7317477ace99fbe399e0b73eea9329fa6595261`](https://github.com/Bruce-Lee-LY/gc-moe/commit/b7317477ace99fbe399e0b73eea9329fa6595261) (2026-11-24, "feat: add gc moe k3"), its own
-`benchmarks/benchmark_sm90_gc_moe.py` with this shape and its routing replaced by the same forced-balanced routing, `--inner-iters 1` (L2 flushed
-before every replay; the script's default 100 flushes once per 100 replays), clocks locked at 1830 MHz. It needs
-peer-accessible GPUs (one host), so it has no EP16 column.
+EP16, two hosts (cross-node exchange over NCCL GIN inside the kernel, GDAKI), QoQ with int8 rows in, µs per layer:
 
-Correctness: every EP8 / EP16 point above, 2 seeds each, against the exact-quantised reference (FP8 activations, dequantised
-weights, quantised intermediate): cos_min >= 0.99993; norm ratio 0.9997-1.0000.
+| Global M (all ranks) | Tokens per rank | QoQ (int8 in) |
+|---:|---:|---:|
+| 8 | 0.5 | 77.2 |
+| 16 | 1 | 90.5 |
+| 32 | 2 | 109.7 |
+| 48 | 3 | 134.2 |
+| 64 | 4 | 159.3 |
+| 96 | 6 | 188.2 |
+| 128 | 8 | 190.3 |
+| 192 | 12 | 196.9 |
+| 256 | 16 | 204.4 |
+| 320 | 20 | 211.5 |
+| 384 | 24 | 219.9 |
+
+Method (`tests/test_h20_ep16.py --impl v2 --layers 8`): forced-balanced routing; one CUDA graph of 8 back-to-back
+launches, each layer with its own weight copy (8 x the expert weights, far more than L2), no flush between the layers;
+time per layer = replay time / 8; median of 30 replays per rank, max over the ranks. Inputs and top-k ids / weights
+are device tensors; no frontend in the span (QoQ bf16 in: the per-token quantisation is inside the launch). Clocks set
+with `nvidia-smi -lgc 1980,1980`; under this load `nvidia-smi dmon` showed an SM clock of 1830 MHz. Global M = tokens
+before top-k summed over all ranks, spread evenly (`--global-tokens M`); rows below 1 token per rank: some ranks have
+1 row, the others 0.
+
+Correctness: every point above, 2 seeds each, against the exact-quantised reference (quantised activations, dequantised
+weights, quantised intermediate): EP8 QoQ cos_min >= 0.99992, EP8 MXFP4 cos_min >= 0.99995, EP16 QoQ cos_min >= 0.99993.
 
 ```bash
-# EP8 (one host)
-torchrun --standalone --nproc-per-node 8 tests/test_h20_ep16.py --mode ep8 --quant mxfp4 --impl v2 \
-  --hidden 4096 --intermediate 1536 --experts 640 --topk 8 --global-tokens 64
+# EP8 (one host); MXFP4: --quant mxfp4 without --bf16-in
+torchrun --standalone --nproc-per-node 8 tests/test_h20_ep16.py --mode ep8 --quant qoq --bf16-in --impl v2 \
+  --hidden 4096 --intermediate 1536 --experts 640 --topk 8 --global-tokens 64 --layers 8
 # EP16 (two hosts, node rank 0 / 1)
 torchrun --nnodes 2 --node-rank <0|1> --nproc-per-node 8 --master-addr <node0> --master-port 29655 \
-  tests/test_h20_ep16.py --mode ep16 --quant mxfp4 --transport gin --impl v2 \
-  --hidden 4096 --intermediate 1536 --experts 640 --topk 8 --global-tokens 128
+  tests/test_h20_ep16.py --mode ep16 --quant qoq --transport gin --impl v2 \
+  --hidden 4096 --intermediate 1536 --experts 640 --topk 8 --global-tokens 128 --layers 8
 ```

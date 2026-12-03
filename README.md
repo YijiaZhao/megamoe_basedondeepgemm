@@ -334,33 +334,23 @@ kernel, with the forced-balanced routing written by one memcpy node in between (
 B200 rows were measured in the same Slurm job and container; upstream DeepGEMM has no Hopper MegaMoE and no FP4-activation (W4A4)
 MegaMoE, so those kernels have no upstream counterpart.
 
-H20 second shape: H4096 / I1536 / E640 / top-8, MXFP4, `deep_gemm.mega.h20_v2`, cold L2, µs (max over ranks of the
-per-rank median). EP8: one host, NVLink P2P, 1830 MHz. EP16: two hosts, cross-node exchange over NCCL GIN inside the
-kernel, 1830 MHz. GC MoE ([Bruce-Lee-LY/gc-moe](https://github.com/Bruce-Lee-LY/gc-moe) `sm90_fp8_fp4_gc_moe`, commit
-[`b7317477ace99fbe399e0b73eea9329fa6595261`](https://github.com/Bruce-Lee-LY/gc-moe/commit/b7317477ace99fbe399e0b73eea9329fa6595261) (2026-11-24, "feat: add gc moe k3")):
-its own benchmark script with the same shape and balanced routing, CUDA graph, cold L2, 1830 MHz; it runs within one
-host (peer-accessible GPUs) only, so it has no EP16 column.
+H20 second shape: H4096 / I1536 / E640 / top-8, `deep_gemm.mega.h20_v2` (one kernel, QoQ W4A8 or MXFP4 weights), µs
+per layer: one CUDA graph of 8 back-to-back layers with their own weights, max over ranks of the per-rank median,
+`nvidia-smi -lgc 1980,1980` (SM clock under this load: 1830 MHz). EP8: one host, NVLink P2P. EP16: two hosts, cross-node
+exchange over NCCL GIN inside the kernel, QoQ with int8 rows in.
 
-| Global M (all ranks) | EP8 tokens/rank | EP8 | GC MoE EP8 | EP16 |
-|---:|---:|---:|---:|---:|
-| 8 | 1 | 77.4 | 91.5 | 99.0 |
-| 16 | 2 | 106.2 | 110.3 | 114.6 |
-| 24 | 3 | 136.0 | 150.7 | 123.6 |
-| 32 | 4 | 161.1 | 189.8 | 142.5 |
-| 40 | 5 | 190.8 | 208.3 | 159.6 |
-| 48 | 6 | 223.0 | 238.1 | 172.3 |
-| 56 | 7 | 251.0 | 268.4 | 181.3 |
-| 64 | 8 | 281.5 | 294.3 | 195.3 |
-| 72 | 9 | 307.7 | 324.9 | 223.4 |
-| 80 | 10 | 337.2 | 353.2 | 232.6 |
-| 88 | 11 | 337.3 | 353.5 | 232.4 |
-| 96 | 12 | 337.3 | 352.1 | 232.4 |
-| 104 | 13 | 337.4 | 374.7 | 234.0 |
-| 112 | 14 | 338.5 | 354.3 | 233.2 |
-| 120 | 15 | 337.9 | 354.6 | 235.0 |
-| 128 | 16 | 338.1 | 353.3 | 235.7 |
+| Global M (all ranks) | EP8 tokens/rank | EP8 QoQ (bf16 in) | EP8 MXFP4 (FP8 in) | EP16 tokens/rank | EP16 QoQ (int8 in) |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 0.5 | 41.3 | 48.1 | — | — |
+| 8 | 1 | 53.7 | 64.9 | 0.5 | 77.2 |
+| 16 | 2 | 71.3 | 89.3 | 1 | 90.5 |
+| 32 | 4 | 118.8 | 144.4 | 2 | 109.7 |
+| 64 | 8 | 227.5 | 286.8 | 4 | 159.3 |
+| 128 | 16 | 293.6 | 362.6 | 8 | 190.3 |
+| 256 | 32 | 298.9 | 366.2 | 16 | 204.4 |
+| 384 | 48 | 304.1 | 369.6 | 24 | 219.9 |
 
-Method and correctness: [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.md#h4096--i1536--e640--top-8-ep8-and-two-node-ep16-2026-11-25).
+EP16 at more points, method and correctness: [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.md#h4096--i1536--e640--top-8-ep8-and-two-node-ep16-2026-12-03).
 
 SM120 (8x RTX 6000D, PCIe P2P, no NVLink; host: [SM120 test host](#sm120-test-host-8x-rtx-6000d)): `fp4_mega_moe_sm120`,
 one EP kernel for W4A8 (MXFP4 weights x MXFP8 activations) and W4A4 MXFP4 / NVFP4, over PCIe P2P or, for peers on
