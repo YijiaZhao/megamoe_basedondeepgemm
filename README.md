@@ -5,7 +5,7 @@ Hopper/H20 APIs plus one shared Fable dynamic-M frontend, the Blackwell/B200 ker
 `sm100_b200/`, the SM120 (RTX PRO 6000 / 6000D) EP decode kernel (`fp4_mega_moe_sm120`) and the SM120 TP kernel
 (`mxfp4_moe_tp_sm120`). Split and Fused retain independent workspaces, layouts, schedulers, and ABI contracts.
 
-**Latest H20 EP8 results (2026-12-03):** [GLM-5.3-Flash, DeepSeek-V4.1-Flash and DeepSeek-V4-Flash — QoQ / MXFP4 / GCMoE](docs/H20_MEGAMOE_RESULTS.md#flash-model-shapes-ep8-qoq--mxfp4--gcmoe-2026-12-03).
+**Latest H20 results (2026-12-03):** [Four shapes: customer shape, GLM-5.3-Flash, DeepSeek-V4.1-Flash and DeepSeek-V4-Flash](#h20-four-shapes-ep8-and-ep16).
 Tables cover 1–256 tokens **per rank** (global M = 8T), with unsupported GLM T=256 cells explicitly marked.
 52 QoQ/MXFP4 points passed correctness; GCMoE has 27 timings without a numerical verification verdict in this sweep.
 
@@ -338,23 +338,86 @@ kernel, with the forced-balanced routing written by one memcpy node in between (
 B200 rows were measured in the same Slurm job and container; upstream DeepGEMM has no Hopper MegaMoE and no FP4-activation (W4A4)
 MegaMoE, so those kernels have no upstream counterpart.
 
-H20 second shape: H4096 / I1536 / E640 / top-8, `deep_gemm.mega.h20_v2` (one kernel, QoQ W4A8 or MXFP4 weights), µs
-per layer: one CUDA graph of 8 back-to-back layers with their own weights, max over ranks of the per-rank median,
-`nvidia-smi -lgc 1980,1980` (SM clock under this load: 1830 MHz). EP8: one host, NVLink P2P. EP16: two hosts, cross-node
-exchange over NCCL GIN inside the kernel, QoQ with int8 rows in.
+### H20: four shapes, EP8 and EP16
 
-| Global M (all ranks) | EP8 tokens/rank | EP8 QoQ (bf16 in) | EP8 MXFP4 (FP8 in) | EP16 tokens/rank | EP16 QoQ (int8 in) |
-|---:|---:|---:|---:|---:|---:|
-| 4 | 0.5 | 41.3 | 48.1 | — | — |
-| 8 | 1 | 53.7 | 64.9 | 0.5 | 77.2 |
-| 16 | 2 | 71.3 | 89.3 | 1 | 90.5 |
-| 32 | 4 | 118.8 | 144.4 | 2 | 109.7 |
-| 64 | 8 | 227.5 | 286.8 | 4 | 159.3 |
-| 128 | 16 | 293.6 | 362.6 | 8 | 190.3 |
-| 256 | 32 | 298.9 | 366.2 | 16 | 204.4 |
-| 384 | 48 | 304.1 | 369.6 | 24 | 219.9 |
+One table per shape. EP16 results occupy columns in the same table as EP8; future measurements extend
+these four tables rather than adding separate EP16 tables. All times are microseconds (lower is better).
+**T = tokens per rank; global M = EP × T.** “—” means no published measurement; “Unsupported” means the run
+hit the kernel capacity limit. GCMoE is an external comparison, not the customer's baseline.
 
-EP16 at more points, method and correctness: [docs/H20_MEGAMOE_RESULTS.md](docs/H20_MEGAMOE_RESULTS.md#h4096--i1536--e640--top-8-ep8-and-two-node-ep16-2026-12-03).
+#### H4096 / I1536 / E640 / top-8 (customer shape)
+
+Eight back-to-back layers with independent weights, time per layer, maximum of per-rank medians.
+Clock setting 1980 MHz (observed under load: 1830 MHz). EP8 uses one host; EP16 uses two hosts with NCCL GIN.
+At T=0.5, half the ranks have one real token and half have none; this is an average, not a fractional input row.
+
+| Tokens/rank T | EP8 QoQ (bf16 in) | EP8 MXFP4 (FP8 in) | EP8 GCMoE | EP16 QoQ (int8 in) | EP16 MXFP4 | EP16 GCMoE |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.5 | 41.3 | 48.1 | — | 77.2 | — | — |
+| 1 | 53.7 | 64.9 | — | 90.5 | — | — |
+| 2 | 71.3 | 89.3 | — | 109.7 | — | — |
+| 3 | — | — | — | 134.2 | — | — |
+| 4 | 118.8 | 144.4 | — | 159.3 | — | — |
+| 6 | — | — | — | 188.2 | — | — |
+| 8 | 227.5 | 286.8 | — | 190.3 | — | — |
+| 12 | — | — | — | 196.9 | — | — |
+| 16 | 293.6 | 362.6 | — | 204.4 | — | — |
+| 20 | — | — | — | 211.5 | — | — |
+| 24 | — | — | — | 219.9 | — | — |
+| 32 | 298.9 | 366.2 | — | — | — | — |
+| 48 | 304.1 | 369.6 | — | — | — | — |
+
+[Customer-shape measurement method and correctness](docs/H20_MEGAMOE_RESULTS.md#h4096--i1536--e640--top-8-ep8-and-two-node-ep16-2026-12-03).
+
+The following three shapes use a different protocol: 1830 MHz, synthetic balanced routing, one operator call
+per CUDA graph, cold L2 before each replay, maximum of per-rank medians over 30 samples. Frontend and shared
+experts are excluded. Every rank has real tokens (no 0-token padding rows). Do not compare their numbers directly
+with the eight-layer protocol above. QoQ/MXFP4: 52 points passed correctness (seed 0); GCMoE: 27 timings,
+with no separate numerical correctness verdict in this sweep. EP16 remains unmeasured for these three shapes.
+
+#### GLM-5.3-Flash — H4096 / I2048 / E256 / top-8
+
+| Tokens/rank T | EP8 QoQ (int8 in) | EP8 MXFP4 (FP8 in) | EP8 GCMoE | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 67.9 | 81.6 | 94.9 | — | — | — |
+| 2 | 99.7 | 119.1 | 135.1 | — | — | — |
+| 4 | 163.7 | 189.9 | 211.6 | — | — | — |
+| 8 | 165.1 | 192.4 | 234.0 | — | — | — |
+| 16 | 169.5 | 194.8 | 216.9 | — | — | — |
+| 32 | 175.5 | 202.6 | 224.3 | — | — | — |
+| 64 | 280.4 | 354.1 | 259.9 | — | — | — |
+| 128 | 508.6 | 659.5 | 372.3 | — | — | — |
+| 256 | Unsupported | Unsupported | 653.4 | — | — | — |
+
+#### DeepSeek-V4.1-Flash — H5120 / I2304 / E384 / top-6
+
+| Tokens/rank T | EP8 QoQ (int8 in) | EP8 MXFP4 (FP8 in) | EP8 GCMoE | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 83.6 | 93.4 | 115.2 | — | — | — |
+| 2 | 124.2 | 149.9 | 170.5 | — | — | — |
+| 4 | 211.1 | 254.1 | 283.7 | — | — | — |
+| 8 | 299.7 | 359.1 | 397.9 | — | — | — |
+| 16 | 303.8 | 360.3 | 396.8 | — | — | — |
+| 32 | 310.6 | 367.3 | 391.3 | — | — | — |
+| 64 | 530.4 | 683.7 | 440.3 | — | — | — |
+| 128 | 768.1 | 1006.5 | 552.4 | — | — | — |
+| 256 | 1486.2 | 1965.4 | 898.3 | — | — | — |
+
+#### DeepSeek-V4-Flash — H4096 / I2048 / E256 / top-6
+
+| Tokens/rank T | EP8 QoQ (int8 in) | EP8 MXFP4 (FP8 in) | EP8 GCMoE | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 66.7 | 80.5 | 97.0 | — | — | — |
+| 2 | 99.5 | 118.2 | 141.4 | — | — | — |
+| 4 | 162.9 | 189.3 | 218.5 | — | — | — |
+| 8 | 165.1 | 192.2 | 221.1 | — | — | — |
+| 16 | 169.5 | 194.9 | 223.8 | — | — | — |
+| 32 | 174.9 | 201.5 | 226.7 | — | — | — |
+| 64 | 277.6 | 352.8 | 257.2 | — | — | — |
+| 128 | 507.6 | 656.6 | 334.2 | — | — | — |
+| 256 | 967.0 | 1277.2 | 651.3 | — | — | — |
+
+GLM T=256 exceeds the expert-tile capacity in both of our formats. [Full Flash-shape method and evidence](docs/H20_MEGAMOE_RESULTS.md#flash-model-shapes-ep8-qoq--mxfp4--gcmoe-2026-12-03).
 
 SM120 (8x RTX 6000D, PCIe P2P, no NVLink; host: [SM120 test host](#sm120-test-host-8x-rtx-6000d)): `fp4_mega_moe_sm120`,
 one EP kernel for W4A8 (MXFP4 weights x MXFP8 activations) and W4A4 MXFP4 / NVFP4, over PCIe P2P or, for peers on
