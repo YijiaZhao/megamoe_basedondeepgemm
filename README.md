@@ -433,9 +433,12 @@ locked at 2430 MHz, slowest rank), this README's shape (H3840), µs per layer:
 |---:|---:|---:|---:|---:|---:|---:|
 | 1 | 139.6 | 150.7 | 155.6 | 135.6 | 149.1 | 155.2 |
 | 16 | 414.5 | 278.3 | 205.3 | 408.7 | 272.1 | 199.8 |
+| 40 | 425.0 | 281.7 \* | 258.6 | 417.8 | 267.9 \* | 247.0 |
 | 64 | 449.7 | 343.2 | 309.3 | 427.7 | 311.1 | 273.6 |
 | 128 | 503.4 | 400.2 | 416.5 | 462.6 | 365.1 | 379.6 |
 | 224 | 640.0 | 564.7 | 577.3 | 560.5 | 508.8 | 544.3 |
+
+\* EP16 at 40 tokens per rank: on two of the HLJ hosts (the EP32 environment), the faster EP16 setup of the two.
 
 Every point (1-224 tokens per rank), NVFP4 and the other three shapes:
 [docs/SM120_MEGAMOE_RESULTS.md](docs/SM120_MEGAMOE_RESULTS.md#r6kd-cx8aas-hosts-ep8--ep16--ep32).
