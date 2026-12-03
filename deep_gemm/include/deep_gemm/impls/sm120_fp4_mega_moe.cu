@@ -1798,8 +1798,8 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
             // the I >= 2048 shapes take W4A4's widths, the I 1280 shape 64 from e 48 (32 is not faster than 16
             // there). Beyond 8 ranks 16-token items hold out to e 48 (the FP8 rows are twice the bytes per token),
             // except for experts of H >= 5120 (DeepSeek-V4.1-Flash, 17.7 MB each), whose second pass of the weights
-            // costs more than the wider item from e 16: 32-token items there (e 18-32: EP16, CX8 and HLJ hosts, 9-15 %
-            // faster; EP32, HLJ hosts, 2-4 %; H 4096 shapes -3 to +2 % with them at e 16-32)
+            // costs more than the wider item from e 16: 32-token items there (EP16 / EP32, CX8 and HLJ hosts; the H 4096
+            // shapes gain nothing from them; the docs' "Tokens per item")
             if (a.W <= 8) {
                 if (a.I >= 2048) nt = e <= 8.f ? 1 : e < 16.f ? 2 : e < 32.f ? 4 : 8;
                 else nt = e < 16.f ? 1 : e < 48.f ? 2 : 8;
