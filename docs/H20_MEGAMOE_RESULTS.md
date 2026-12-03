@@ -1,7 +1,101 @@
 # H20 MegaMoE results (8x H20-3e)
 
-Moved verbatim from the README of 2026-09-13; the measurement method, pass counts and scripts are as described here.
+Latest Flash-shape EP8 results are listed first. Historical measurements retain their own methods and dates.
 Back to the [README](../README.md); Blackwell results: [B200_MEGAMOE_RESULTS.md](B200_MEGAMOE_RESULTS.md).
+
+## Flash model shapes: EP8 QoQ / MXFP4 / GCMoE (2026-12-03)
+
+Eight H20-3e GPUs, 1830 MHz clock setting, NVLink P2P, synthetic balanced routing.
+**T = tokens per rank; global M = 8T**, before top-k expansion. All ranks have real tokens in this sweep;
+there are no 0-token padding rows. These are routed MoE operator measurements, not full-model inference;
+frontend routing and shared experts are excluded. Units: microseconds, lower is better.
+
+QoQ uses int8 activations; MXFP4 uses FP8 activations. GCMoE is the external
+`gc_moe.sm90_fp8_fp4_gc_moe` FP8/FP4 operator (the run wrapper identifies upstream `b731747`;
+package version `0.7.0+local`, source hash retained in the data).
+GCMoE is **not the customer's baseline**. No customer measurements for these three shapes were supplied.
+The implementations use their own quantization/reference paths and generated inputs, not identical tensors.
+
+Each timed CUDA graph contains one operator call, with cold L2 before each replay; 30 samples per rank,
+maximum of per-rank medians. Our harness uses a 256 MiB flush and an all-reduce before replay,
+three discarded timed replays, and the upper middle sample as median. GCMoE uses its benchmark's
+flush/barrier path, 10 warmups and `inner_iters=1`; its reported slowest-rank median is used directly.
+These tables must not be mixed with the eight-layer, independent-weight H4096/I1536 customer-shape tables below.
+GLM QoQ T=1–128 was retained from the initial .8 run; the remaining successful points were collected on .7.
+The campaign checks GPU idleness before and after runs; the retained per-point logs do not contain full GPU telemetry.
+
+**Validation:** all 52 successful QoQ/MXFP4 points have `VERIFY ... -> PASS` (seed 0) before `BENCH`.
+The 27 GCMoE timings are benchmark results; this sweep contains no separate numerical correctness verdict for GCMoE.
+GLM T=256 fails our kernel's expert-tile capacity check in both formats, so it has no latency value.
+The sweep is finished with that limitation; EP16 for these three model shapes is not included.
+
+Machine-readable values, source-file hashes, VERIFY/BENCH excerpts and GCMoE per-rank medians:
+[EP8 evidence](results/h20_flash_ep8_20261203.json).
+
+### GLM-5.3-Flash
+
+H4096 / I2048 / E256 / top-8.
+
+| Tokens/rank T | Global M | QoQ (int8 in) | MXFP4 (FP8 in) | GCMoE (FP8/FP4) |
+|---:|---:|---:|---:|---:|
+| 1 | 8 | 67.9 | 81.6 | 94.9 |
+| 2 | 16 | 99.7 | 119.1 | 135.1 |
+| 4 | 32 | 163.7 | 189.9 | 211.6 |
+| 8 | 64 | 165.1 | 192.4 | 234.0 |
+| 16 | 128 | 169.5 | 194.8 | 216.9 |
+| 32 | 256 | 175.5 | 202.6 | 224.3 |
+| 64 | 512 | 280.4 | 354.1 | 259.9 |
+| 128 | 1024 | 508.6 | 659.5 | 372.3 |
+| 256 | 2048 | Unsupported | Unsupported | 653.4 |
+
+### DeepSeek-V4.1-Flash
+
+H5120 / I2304 / E384 / top-6.
+
+| Tokens/rank T | Global M | QoQ (int8 in) | MXFP4 (FP8 in) | GCMoE (FP8/FP4) |
+|---:|---:|---:|---:|---:|
+| 1 | 8 | 83.6 | 93.4 | 115.2 |
+| 2 | 16 | 124.2 | 149.9 | 170.5 |
+| 4 | 32 | 211.1 | 254.1 | 283.7 |
+| 8 | 64 | 299.7 | 359.1 | 397.9 |
+| 16 | 128 | 303.8 | 360.3 | 396.8 |
+| 32 | 256 | 310.6 | 367.3 | 391.3 |
+| 64 | 512 | 530.4 | 683.7 | 440.3 |
+| 128 | 1024 | 768.1 | 1006.5 | 552.4 |
+| 256 | 2048 | 1486.2 | 1965.4 | 898.3 |
+
+### DeepSeek-V4-Flash
+
+H4096 / I2048 / E256 / top-6.
+
+| Tokens/rank T | Global M | QoQ (int8 in) | MXFP4 (FP8 in) | GCMoE (FP8/FP4) |
+|---:|---:|---:|---:|---:|
+| 1 | 8 | 66.7 | 80.5 | 97.0 |
+| 2 | 16 | 99.5 | 118.2 | 141.4 |
+| 4 | 32 | 162.9 | 189.3 | 218.5 |
+| 8 | 64 | 165.1 | 192.2 | 221.1 |
+| 16 | 128 | 169.5 | 194.9 | 223.8 |
+| 32 | 256 | 174.9 | 201.5 | 226.7 |
+| 64 | 512 | 277.6 | 352.8 | 257.2 |
+| 128 | 1024 | 507.6 | 656.6 | 334.2 |
+| 256 | 2048 | 967.0 | 1277.2 | 651.3 |
+
+QoQ and MXFP4 are faster than GCMoE at all measured T=1–32 points; GCMoE is faster at T=64–256
+where our kernels have valid results. This crossover applies to this synthetic sweep, not arbitrary model routing.
+
+Reproduce our side from the repo root on eight idle GPUs with clocks set to 1830 MHz:
+
+```bash
+# GLM example, T=8 (global M=64); use --quant mxfp4 for MXFP4.
+torchrun --standalone --nproc-per-node 8 tests/test_h20_ep16.py --mode ep8 --impl v2 \
+  --quant qoq --hidden 4096 --intermediate 2048 --experts 256 --topk 8 \
+  --global-tokens 64 --seeds 1 --iters 30 --layers 1
+# DSV4.1: H5120 I2304 E384 top6; DSV4: H4096 I2048 E256 top6.
+```
+
+The external GCMoE run used `GC_BALANCED=1`, `benchmark_sm90_gc_moe_bal.py --gc-only`,
+`--inner-iters 1`, and `--num-tokens-per-rank-list 1,2,4,8,16,32,64,128,256` with each shape above.
+That external modified benchmark is not shipped in this repository; the archived statistics identify the measured package.
 
 ## Performance results (2026-09-13)
 

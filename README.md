@@ -5,6 +5,10 @@ Hopper/H20 APIs plus one shared Fable dynamic-M frontend, the Blackwell/B200 ker
 `sm100_b200/`, the SM120 (RTX PRO 6000 / 6000D) EP decode kernel (`fp4_mega_moe_sm120`) and the SM120 TP kernel
 (`mxfp4_moe_tp_sm120`). Split and Fused retain independent workspaces, layouts, schedulers, and ABI contracts.
 
+**Latest H20 EP8 results (2026-12-03):** [GLM-5.3-Flash, DeepSeek-V4.1-Flash and DeepSeek-V4-Flash — QoQ / MXFP4 / GCMoE](docs/H20_MEGAMOE_RESULTS.md#flash-model-shapes-ep8-qoq--mxfp4--gcmoe-2026-12-03).
+Tables cover 1–256 tokens **per rank** (global M = 8T), with unsupported GLM T=256 cells explicitly marked.
+52 QoQ/MXFP4 points passed correctness; GCMoE has 27 timings without a numerical verification verdict in this sweep.
+
 Best measured MegaMoE kernel time (single kernel, forced-balanced, E384 / H3072 / I1280 / top-8 / EP8,
 GPU 0, median of the last 3 of 30 streamed replays, µs at global M = 2 / 4 / 8 / 16; full tables in
 [Performance results](#performance-results)):
