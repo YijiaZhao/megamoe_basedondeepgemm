@@ -11,11 +11,11 @@
  * 8 gate / 8 up, so a 16-row MMA block holds 8 SwiGLU pairs (acc rows g / g+8); the per-row factor 2^e_ref is applied
  * in the epilogue. The m16n8k32 A fragment of lane (g, c) for K32 step s is exactly word s of chunk c of rows g, g+8,
  * decoded by `dq` (prmt LUT, 7 ALU ops per 8 values).
- * A work item is one 256-row weight tile x one tile of 8 tokens of one local expert. CTA = 2 math warpgroups + 1
+ * A work item is one 256-row weight tile x one tile of 8, 16 or 32 tokens of one local expert. CTA = 2 math warpgroups + 1
  * producer warp, H20V2_CPS CTAs per SM: the producer streams the tile's K128 blocks (20 KB each, cp.async.bulk) into a
- * ring of H20V2_STAGES smem slots together with the K128 block of the item's 8 token rows (one 2D TMA box, 128B
+ * ring of H20V2_STAGES slots (8 tokens) or 3 slots (16/32 tokens) together with the K128 blocks of the item's token rows (8-row 2D TMA boxes, 128B
  * swizzle = the wgmma B operand; the rows are first compacted per expert); warpgroup w
- * decodes rows 128w..128w+127 (two m64 tiles) and runs RS wgmma m64n8k32 per K128 block. 16-row block
+ * decodes rows 128w..128w+127 (two m64 tiles) and runs RS wgmma m64n8/16/32k32 per K128 block. 16-row block
  * b = 8w + 4j + (warp % 4) of m64 tile j: L1 output columns 8b..8b+7 (the item's 128 = one FC2 input scale group).
  *
  * Two-node EP16 (H20V2_GIN=1, NCCL Device API; window layout of layout/h20_ep16_gin.cuh): every rank first puts its T
@@ -24,6 +24,9 @@
  * with every top-k id mapped to this node's experts (-1 when on the other node). The combine puts each peer row's
  * partial sum back (signal 1 + row) and adds the peer's partial of each own row before writing y.
  */
+#include <climits>
+#include <cstddef>
+#include <numeric>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda.h>
@@ -63,6 +66,16 @@
 #define H20V2_STAGES 4  // smem ring slots (one K128 block of a weight tile + of the 8 token rows each)
 #endif
 
+// Preserve n8 scale prefetch and release the ring slot as soon as its MMA retires.
+#ifndef H20V2_SMALL_PIPE
+#define H20V2_SMALL_PIPE 1
+#endif
+
+// Experimental row serialization; disabled by default.
+#ifndef H20V2_ROW_SERIAL
+#define H20V2_ROW_SERIAL 0
+#endif
+
 #ifndef H20V2_QOQ
 #define H20V2_QOQ 0  // QServe W4A8 (QoQ): uint4 codes + per (row, K128) zero point z / scale s2, int8 activations
 #endif
@@ -88,14 +101,11 @@
 constexpr int kWarps = 8;  // math warps; warp kWarps is the weight producer
 constexpr int kMathThreads = kWarps * 32;
 constexpr int kThreads = kMathThreads + 64;  // + the producer warp (kWarps) and the epilogue warp (kWarps + 1)
-constexpr int kStages = H20V2_STAGES;
 constexpr int kBlkBytes = 256 * 80;                // one K128 block of a weight tile
-constexpr int kStageBytes = kBlkBytes + 1024;       // + the K128 block of the item's 8 token rows
 constexpr int kNbPerWarp = 2;
 constexpr int kRowsPerItem = kWarps * kNbPerWarp * 16;  // 256 = one packed weight tile
 constexpr int kTile = 8;
-constexpr int kMaxNt = 1;
-constexpr int kMaxT = kTile * kMaxNt;
+constexpr int kMaxNt = 4;
 constexpr int kMaxWorld = 16;
 constexpr int kMaxEl = 128;
 constexpr int kMaxKb = 64;  // K <= 8192
@@ -106,10 +116,9 @@ constexpr int kErrDispatchWait = 1, kErrL1Wait = 2, kErrCombineWait = 3, kErrRou
 constexpr int kCtrDispatch = 0, kCtrQueue = 1, kCtrL2Done = 2, kCtrErr = 3, kCtrExit = 4, kCtrEpoch = 5;
 constexpr int kCtrCompact = 6;  // CTAs done compacting the pool rows
 constexpr int kCtrFlag = 8, kCtrL1 = 16;
-constexpr int kMaxTiles = 2048;               // expert tiles of 8 tokens per call
-constexpr int kCtrTileX = kCtrL1 + kMaxEl;     // [tile]: epoch once the tile's rows are compacted (never reset)
-constexpr int kCtrRowDone = kCtrTileX + kMaxTiles;  // EP16 [peer row]: combine chunks summed (self-resetting)
-constexpr int kCtrInts = kCtrRowDone + 256;
+// Counter regions are sized from the caller's token capacity, not a fixed tile ceiling.
+constexpr int kCtrTileX = kCtrL1 + kMaxEl;
+
 
 // a pool row: H E4M3 values, H/128 fp32 scales, then 16 bytes: int source token*8 + k, float top-k weight
 // pool row: x, K128 scales (QoQ: + K128 sums of the int8 x), 16 B meta
@@ -145,9 +154,13 @@ struct Args {
     Peers peers;
     int T, H, I, EL, W, TOPK, TCAP, rank;
     int Town;                  // EP16: own rows (T = 2 Town: own + the rail peer's); EP8: T
+    int ctr_row_done;  // occupy the padding after Town; preserve the original parameter offsets
     deep_gemm::H20Ep16Gin gin; // EP16 NIC window (H20V2_GIN)
     float clamp;
+    int tokens_per_expert;  // occupy the original trailing padding
 };
+static_assert(offsetof(Args, gin) == offsetof(Args, Town) + 8);
+static_assert(sizeof(Args) == offsetof(Args, clamp) + 8);
 
 __device__ __forceinline__ uint64_t gtime() {
     uint64_t t;
@@ -255,6 +268,46 @@ __device__ __forceinline__ void wgmma_rs_first(float (&d)[4], const uint32_t (&a
                  : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
 }
+__device__ __forceinline__ void wgmma_rs(int (&d)[8], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n16k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1;\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(int (&d)[8], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n16k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 0;\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(float (&d)[8], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1;\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(float (&d)[8], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 0, 1, 1;\n"
+                 : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(int (&d)[16], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1;\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(int (&d)[16], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 0;\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]), "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(float (&d)[16], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1;\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(float (&d)[16], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 0, 1, 1;\n"
+                 : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
 // K-major 128B-swizzled B tile (8 token rows of 128 B per K128 block, blocks 1 KB apart)
 __device__ __forceinline__ uint64_t b_desc(const void *p) {
     return uint64_t((smem_u32(p) >> 4) & 0x3fff) | (uint64_t(1024 >> 4) << 32) | (uint64_t(1) << 62);
@@ -276,15 +329,19 @@ __device__ __forceinline__ void tma_2d(void *dst, const CUtensorMap *tm, int c0,
 // Consumes KB ring stages (weights + B block; stage counter st, advanced by KB), releasing each once its weight words
 // are in registers and its wgmmas are done. xs: the item's 8 token scale rows (stride KB); QoQ: xq the 8 tokens'
 // K128 sums (stride KB), fin += (acc - z * sum) * s2 * scale per K128 block (z, s2: bytes 64 / 65 of the row).
-__device__ __forceinline__ void item_gemm(float (&fin)[2][4], int KB, const uint8_t *ring, uint64_t *full,
+template <int NT>
+__device__ __forceinline__ void item_gemm(float (&fin)[NT][2][4], int KB, const uint8_t *ring, uint64_t *full,
                                           uint64_t *empty, int &st, const float *xs, const int *xq, const uint2 *lut,
                                           int warp, int lane) {
+    constexpr int kStages = NT == 1 ? H20V2_STAGES : 3;
     const int g = lane / 4, c = lane % 4, wg = warp / 4, wi = warp % 4;
 #pragma unroll
-    for (int j = 0; j < 2; ++j) fin[j][0] = fin[j][1] = fin[j][2] = fin[j][3] = 0.f;
-    const float *xs0 = xs + (2 * c) * KB;  // this lane's two tokens' K128 scales (xs0[KB]: the second token's)
+    for (int sub = 0; sub < NT; ++sub)
+        for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 4; ++i) fin[sub][j][i] = 0.f;
+    const float *early_xs = xs + (2 * c) * KB;
 #if H20V2_QOQ
-    const int *xq0 = xq + (2 * c) * KB;
+    const int *early_xq = xq + (2 * c) * KB;
 #endif
     const uint32_t row_off = (wg * 128 + wi * 16 + g) * 80;  // + j * 64 rows; + 8 rows
     const char *lutb = reinterpret_cast<const char *>(lut);
@@ -292,96 +349,128 @@ __device__ __forceinline__ void item_gemm(float (&fin)[2][4], int KB, const uint
     uint32_t ph = (st / kStages) & 1;
 #pragma unroll 1
     for (int kb = 0; kb < KB; ++kb, ++st) {
-        const float sc0 = __ldg(xs0), sc1 = __ldg(xs0 + KB);
-        ++xs0;
+        // For n8, issue scale reads before the ring wait and MMA so their latency overlaps compute.
+        float early_sc0 = 0.f, early_sc1 = 0.f;
 #if H20V2_QOQ
-        const int sx0 = __ldg(xq0), sx1 = __ldg(xq0 + KB);
-        ++xq0;
+        int early_sx0 = 0, early_sx1 = 0;
 #endif
+        if constexpr (NT == 1 && H20V2_SMALL_PIPE) {
+            early_sc0 = __ldg(early_xs), early_sc1 = __ldg(early_xs + KB);
+            ++early_xs;
+#if H20V2_QOQ
+            early_sx0 = __ldg(early_xq), early_sx1 = __ldg(early_xq + KB);
+            ++early_xq;
+#endif
+        }
         bar_wait(full + d, ph);
-        const uint8_t *sl = ring + d * kStageBytes;
-        uint4 w[2][2];
-        uint32_t sw[2][2];
+        const uint8_t *sl = ring + d * (kBlkBytes + NT * 1024);
+        constexpr int kRowGroups = H20V2_ROW_SERIAL && NT > 1 ? 1 : 2;
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const uint8_t *r0 = sl + row_off + j * 64 * 80;
-            w[j][0] = *reinterpret_cast<const uint4 *>(r0 + c * 16);
-            w[j][1] = *reinterpret_cast<const uint4 *>(r0 + 640 + c * 16);
-            sw[j][0] = *reinterpret_cast<const uint32_t *>(r0 + 64);
-            sw[j][1] = *reinterpret_cast<const uint32_t *>(r0 + 704);
-        }
-        uint32_t af[2][4][4];
+        for (int row_base = 0; row_base < 2; row_base += kRowGroups) {
+            uint4 w[kRowGroups][2];
+            uint32_t sw[kRowGroups][2];
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const uint32_t x0 = q == 0 ? w[j][0].x : q == 1 ? w[j][0].y : q == 2 ? w[j][0].z : w[j][0].w;
-                const uint32_t x1 = q == 0 ? w[j][1].x : q == 1 ? w[j][1].y : q == 2 ? w[j][1].z : w[j][1].w;
-#if H20V2_QOQ
-                // high nibbles: K 4c..4c+3, low nibbles: K 16+4c..; the u8 codes go to the IGMMA as they are
-                af[j][q][0] = (x0 >> 4) & 0x0f0f0f0fu, af[j][q][1] = (x1 >> 4) & 0x0f0f0f0fu;
-                af[j][q][2] = x0 & 0x0f0f0f0fu, af[j][q][3] = x1 & 0x0f0f0f0fu;
-#else
-                // scale bytes hold the LUT index x 8 (byte offset of its uint2 entry; see h20_v2.py)
-                const uint2 d0 = dq(x0, *reinterpret_cast<const uint2 *>(lutb + __byte_perm(sw[j][0], 0u, 0x4440u + q)));
-                const uint2 d1 = dq(x1, *reinterpret_cast<const uint2 *>(lutb + __byte_perm(sw[j][1], 0u, 0x4440u + q)));
-                af[j][q][0] = d0.x, af[j][q][1] = d1.x, af[j][q][2] = d0.y, af[j][q][3] = d1.y;
-#endif
+            for (int j = 0; j < kRowGroups; ++j) {
+                const uint8_t *r0 = sl + row_off + (row_base + j) * 64 * 80;
+                w[j][0] = *reinterpret_cast<const uint4 *>(r0 + c * 16);
+                w[j][1] = *reinterpret_cast<const uint4 *>(r0 + 640 + c * 16);
+                sw[j][0] = *reinterpret_cast<const uint32_t *>(r0 + 64);
+                sw[j][1] = *reinterpret_cast<const uint32_t *>(r0 + 704);
             }
+            uint32_t af[kRowGroups][4][4];
+#pragma unroll
+            for (int j = 0; j < kRowGroups; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t x0 = q == 0 ? w[j][0].x : q == 1 ? w[j][0].y : q == 2 ? w[j][0].z : w[j][0].w;
+                    const uint32_t x1 = q == 0 ? w[j][1].x : q == 1 ? w[j][1].y : q == 2 ? w[j][1].z : w[j][1].w;
 #if H20V2_QOQ
-        int acc[2][4];
+                    // high nibbles: K 4c..4c+3, low nibbles: K 16+4c..; the u8 codes go to the IGMMA as they are
+                    af[j][q][0] = (x0 >> 4) & 0x0f0f0f0fu, af[j][q][1] = (x1 >> 4) & 0x0f0f0f0fu;
+                    af[j][q][2] = x0 & 0x0f0f0f0fu, af[j][q][3] = x1 & 0x0f0f0f0fu;
 #else
-        float acc[2][4];
+                    // scale bytes hold the LUT index x 8 (byte offset of its uint2 entry; see h20_v2.py)
+                    const uint2 d0 = dq(x0, *reinterpret_cast<const uint2 *>(lutb + __byte_perm(sw[j][0], 0u, 0x4440u + q)));
+                    const uint2 d1 = dq(x1, *reinterpret_cast<const uint2 *>(lutb + __byte_perm(sw[j][1], 0u, 0x4440u + q)));
+                    af[j][q][0] = d0.x, af[j][q][1] = d1.x, af[j][q][2] = d0.y, af[j][q][3] = d1.y;
+#endif
+                }
+#if H20V2_QOQ
+            int acc[kRowGroups][4 * NT];
+#else
+            float acc[kRowGroups][4 * NT];
 #endif
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < kRowGroups; ++j)
 #pragma unroll
-            for (int q = 0; q < 4; ++q)
+                for (int q = 0; q < 4; ++q)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) fence_r(af[j][q][i]);
-        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-        const uint64_t desc = b_desc(sl + kBlkBytes);
+                    for (int i = 0; i < 4; ++i) fence_r(af[j][q][i]);
+            asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+            const uint64_t desc = b_desc(sl + kBlkBytes);
 #pragma unroll
-        for (int j = 0; j < 2; ++j) wgmma_rs_first(acc[j], af[j][0], desc);
+            for (int j = 0; j < kRowGroups; ++j) wgmma_rs_first(acc[j], af[j][0], desc);
 #pragma unroll
-        for (int q = 1; q < 4; ++q)
+            for (int q = 1; q < 4; ++q)
 #pragma unroll
-            for (int j = 0; j < 2; ++j) wgmma_rs(acc[j], af[j][q], desc + uint64_t(q * 2));
-        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+                for (int j = 0; j < kRowGroups; ++j) wgmma_rs(acc[j], af[j][q], desc + uint64_t(q * 2));
+            asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < kRowGroups; ++j)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) fence_f(acc[j][i]);
-        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+                for (int i = 0; i < 4 * NT; ++i) fence_f(acc[j][i]);
+            asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < kRowGroups; ++j)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) fence_f(acc[j][i]);
+                for (int i = 0; i < 4 * NT; ++i) fence_f(acc[j][i]);
+            // Keep register-source operands live until the asynchronous MMA has retired.
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < kRowGroups; ++j)
 #pragma unroll
-            for (int q = 0; q < 4; ++q)
+                for (int q = 0; q < 4; ++q)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) fence_r(af[j][q][i]);
-        __syncwarp();
-        if (lane == 0) bar_arrive(empty + d);  // the B block is read by the wgmmas: release after the wait
-        if (++d == kStages) d = 0, ph ^= 1u;
+                    for (int i = 0; i < 4; ++i) fence_r(af[j][q][i]);
+            if constexpr (NT == 1 && H20V2_SMALL_PIPE) {
+                // All shared-memory operands are retired; promotion uses registers only.
+                __syncwarp();
+                if (lane == 0) bar_arrive(empty + d);
+                if (++d == kStages) d = 0, ph ^= 1u;
+            }
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+            for (int sub = 0; sub < NT; ++sub) {
+                const float *xs0 = xs + (sub * kTile + 2 * c) * KB + kb;
+                const float sc0 = NT == 1 && H20V2_SMALL_PIPE ? early_sc0 : __ldg(xs0);
+                const float sc1 = NT == 1 && H20V2_SMALL_PIPE ? early_sc1 : __ldg(xs0 + KB);
 #if H20V2_QOQ
-            const int z0 = (sw[j][0] >> 8) & 0xff, z1 = (sw[j][1] >> 8) & 0xff;
-            const float s0 = float(sw[j][0] & 0xff), s1 = float(sw[j][1] & 0xff);
-            fin[j][0] += float(acc[j][0] - z0 * sx0) * (s0 * sc0);
-            fin[j][1] += float(acc[j][1] - z0 * sx1) * (s0 * sc1);
-            fin[j][2] += float(acc[j][2] - z1 * sx0) * (s1 * sc0);
-            fin[j][3] += float(acc[j][3] - z1 * sx1) * (s1 * sc1);
-#else
-            fin[j][0] += acc[j][0] * sc0;
-            fin[j][1] += acc[j][1] * sc1;
-            fin[j][2] += acc[j][2] * sc0;
-            fin[j][3] += acc[j][3] * sc1;
+                const int *xq0 = xq + (sub * kTile + 2 * c) * KB + kb;
+                const int sx0 = NT == 1 && H20V2_SMALL_PIPE ? early_sx0 : __ldg(xq0);
+                const int sx1 = NT == 1 && H20V2_SMALL_PIPE ? early_sx1 : __ldg(xq0 + KB);
 #endif
+#pragma unroll
+                for (int j = 0; j < kRowGroups; ++j) {
+#if H20V2_QOQ
+                    const int z0 = (sw[j][0] >> 8) & 0xff, z1 = (sw[j][1] >> 8) & 0xff;
+                    const float s0 = float(sw[j][0] & 0xff), s1 = float(sw[j][1] & 0xff);
+                    fin[sub][row_base + j][0] += float(acc[j][sub * 4] - z0 * sx0) * (s0 * sc0);
+                    fin[sub][row_base + j][1] += float(acc[j][sub * 4 + 1] - z0 * sx1) * (s0 * sc1);
+                    fin[sub][row_base + j][2] += float(acc[j][sub * 4 + 2] - z1 * sx0) * (s1 * sc0);
+                    fin[sub][row_base + j][3] += float(acc[j][sub * 4 + 3] - z1 * sx1) * (s1 * sc1);
+#else
+                    fin[sub][row_base + j][0] += acc[j][sub * 4] * sc0;
+                    fin[sub][row_base + j][1] += acc[j][sub * 4 + 1] * sc1;
+                    fin[sub][row_base + j][2] += acc[j][sub * 4 + 2] * sc0;
+                    fin[sub][row_base + j][3] += acc[j][sub * 4 + 3] * sc1;
+#endif
+                }
+            }
         }
+        if constexpr (!(NT == 1 && H20V2_SMALL_PIPE)) {
+            __syncwarp();
+            if (lane == 0) bar_arrive(empty + d);
+            if (++d == kStages) d = 0, ph ^= 1u;
+        }
+
     }
 }
 
@@ -430,10 +519,12 @@ __device__ __forceinline__ void item_decode(int item, int ntiles, int nblk1, int
 }
 __device__ __forceinline__ int first_item(unsigned block, unsigned grid) { return int(grid - 1 - block); }
 
-template <int NT>
-__global__ void __launch_bounds__(kThreads, H20V2_CPS)
+template <int NT, bool WideCounts = false>
+__global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
     h20_v2_mega_moe_kernel(Args a, const __grid_constant__ CUtensorMap tm_x, const __grid_constant__ CUtensorMap tm_inter) {
-    static_assert(NT == 1, "8 tokens per item");
+    static_assert(NT == 1 || NT == 2 || NT == 4, "8, 16 or 32 tokens per item");
+    constexpr int kStages = NT == 1 ? H20V2_STAGES : 3;
+    constexpr int kStageBytes = kBlkBytes + NT * 1024;
     constexpr int kT = kTile * NT;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int H = a.H, I = a.I, EL = a.EL, W = a.W, TOPK = a.TOPK, TCAP = a.TCAP;
@@ -446,8 +537,8 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
     __shared__ int s_mail[2];
     // math -> epilogue warp hand-off, two slots: L1 [tok][128] fp32 SwiGLU outputs / L2 [tok][256] bf16 partials,
     // the tokens' info and the item (expert, tile, rb | l1 << 16, valid tokens; expert < 0: no more items)
-    __shared__ __align__(16) uint8_t s_ebuf[2][kTile * kRowsPerItem * 2];
-    __shared__ int4 s_einfo[2][kMaxT], s_eitem[2];
+    __shared__ __align__(16) uint8_t s_ebuf[2][kT * kRowsPerItem * 2];
+    __shared__ int4 s_einfo[2][kT], s_eitem[2];
     __shared__ uint64_t s_efull[2], s_eempty[2];
     // dynamic: ring of kStages x (weight K128 block 20 KB | token K128 block 1 KB, 128B swizzle)
     extern __shared__ __align__(1024) uint8_t ring[];
@@ -569,12 +660,12 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
         const int rhalf = (epoch & 1) * W * EL;
         for (int u = threadIdx.x; u < W * EL; u += blockDim.x) {
             const int d = u / EL;
-            if (H20V2_RTAG)
+            if (H20V2_RTAG && (NT == 1 ? !WideCounts : TCAP <= 65535))
                 st_flag(a.peers.route[d] + rhalf + a.rank * EL + u % EL, int((uint32_t(epoch) << 16) | uint32_t(m.cnt[d][u % EL])));
             else
                 a.peers.route[d][rhalf + a.rank * EL + u % EL] = m.cnt[d][u % EL];
         }
-        if (!H20V2_RTAG) {
+        if (!(H20V2_RTAG && (NT == 1 ? !WideCounts : TCAP <= 65535))) {
             __threadfence_system();
             __syncthreads();
             if (int(threadIdx.x) < W) st_flag(a.peers.route_flag[threadIdx.x] + a.rank, epoch);
@@ -699,7 +790,7 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
 
     // ---------------- per-expert map from the exchanged counts
     const bool poller = blockIdx.x == gridDim.x - 1;
-    if (H20V2_RTAG) {  // every count once it carries this epoch
+    if (H20V2_RTAG && (NT == 1 ? !WideCounts : TCAP <= 65535)) {  // every count once it carries this epoch
         const volatile uint32_t *rt = reinterpret_cast<const volatile uint32_t *>(a.peers.route[a.rank] + (epoch & 1) * W * EL);
         const uint64_t t0 = gtime();
         for (int u = threadIdx.x; u < W * EL; u += blockDim.x) {
@@ -771,7 +862,7 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
         const uint8_t *pool = a.peers.pool[a.rank];
         const int RX = pool_rx(H);
         const int g = lane / 4, c = lane % 4;
-        const int TOKE = W * TCAP;
+        const int TOKE = NT == 1 ? W * TCAP : a.tokens_per_expert;
 
         if (warp == kWarps) {  // producer: claims the items, streams weight blocks + token blocks into the ring
             if (lane == 0) {
@@ -806,12 +897,14 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
                         bulk_nx(dst, tbase + size_t(kb) * kBlkBytes, kBlkBytes, s_full + d);
                         if (!b_ready) {
                             if (!(l1 ? wait_ge(ctr + kCtrTileX + tile_g, epoch, false)
-                                     : wait_ge(ctr + kCtrL1 + el, ((m.ne[el] + kT - 1) / kT) * nblk1, false)))
+                                     : wait_ge(ctr + kCtrL1 + el,
+                                               ((m.ne[el] + kT - 1) / kT) * nblk1, false)))
                                 atomicExch(ctr + kCtrErr, kErrL1Wait);
                             asm volatile("fence.proxy.async.global;" ::: "memory");
                             b_ready = true;
                         }
-                        tma_2d(dst + kBlkBytes, tm, kb * 128, row0, s_full + d);
+                        for (int sub = 0; sub < NT; ++sub)
+                            tma_2d(dst + kBlkBytes + sub * 1024, tm, kb * 128, row0 + sub * kTile, s_full + d);
                     }
                     item = int(gridDim.x) + atomicAdd(ctr + kCtrQueue, 1);
                 }
@@ -955,22 +1048,28 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
                 const int row0 = el * TOKE + tile * kT;
                 // the tile's token info / scales: compacted (FC1) / written by every FC1 item of the tile (FC2)
                 if (threadIdx.x == 0 && !(l1 ? wait_ge(ctr + kCtrTileX + tile_g, epoch, false)
-                                             : wait_ge(ctr + kCtrL1 + el, ((m.ne[el] + kT - 1) / kT) * nblk1, false)))
+                                             : wait_ge(ctr + kCtrL1 + el,
+                                               ((m.ne[el] + kT - 1) / kT) * nblk1, false)))
                     atomicExch(ctr + kCtrErr, kErrL1Wait);
                 math_sync();
                 // token info for the epilogue warp and this lane's two top-k weights (L1), loaded before the GEMM
                 const int4 info = int(threadIdx.x) < kT ? a.tinfo[row0 + threadIdx.x] : make_int4(0, 0, 0, 0);
-                const float wk0 = l1 ? __int_as_float(a.tinfo[row0 + 2 * c].z) : 0.f;
-                const float wk1 = l1 ? __int_as_float(a.tinfo[row0 + 2 * c + 1].z) : 0.f;
+
+                const float early_wk0 = NT == 1 && H20V2_SMALL_PIPE && l1 ? __int_as_float(a.tinfo[row0 + 2 * c].z) : 0.f;
+                const float early_wk1 = NT == 1 && H20V2_SMALL_PIPE && l1 ? __int_as_float(a.tinfo[row0 + 2 * c + 1].z) : 0.f;
                 { const unsigned long long t2 = gtime(); st_[6] += t2 - ts; ts = t2; }
                 const float *xs = l1 ? a.xsd + size_t(row0) * (H / 128) : a.inter_s + size_t(row0) * (I / 128);
                 const int *xq = l1 ? a.xsumd + size_t(row0) * (H / 128) : a.inter_sum + size_t(row0) * (I / 128);
-                float acc[2][4];
-                item_gemm(acc, KB, ring, s_full, s_empty, st, xs, xq, s_lut, warp, lane);
+                float acc[NT][2][4];
+                item_gemm<NT>(acc, KB, ring, s_full, s_empty, st, xs, xq, s_lut, warp, lane);
                 { const unsigned long long t2 = gtime(); st_[9] += t2 - ts; ts = t2; }
                 // hand off to the epilogue warp (slot n & 1, free once it finished item n - 2)
                 const int es = n & 1;
                 if (n >= 2) bar_wait(s_eempty + es, ((n >> 1) - 1) & 1);
+#pragma unroll
+                for (int sub = 0; sub < NT; ++sub) {
+                    const float wk0 = NT == 1 && H20V2_SMALL_PIPE ? early_wk0 : l1 ? __int_as_float(a.tinfo[row0 + sub * kTile + 2 * c].z) : 0.f;
+                    const float wk1 = NT == 1 && H20V2_SMALL_PIPE ? early_wk1 : l1 ? __int_as_float(a.tinfo[row0 + sub * kTile + 2 * c + 1].z) : 0.f;
                 if (l1) {
                     // SwiGLU: block b, rows g (gate) / g+8 (up) -> output col b*8 + g; tokens 2c, 2c+1
                     float *buf = reinterpret_cast<float *>(s_ebuf[es]);
@@ -981,11 +1080,11 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
                         const float sg = __ldg(rs + b * 16 + g), su = __ldg(rs + b * 16 + 8 + g);
 #pragma unroll
                         for (int h = 0; h < 2; ++h) {
-                            const int tk = 2 * c + h;
+                            const int tk = sub * kTile + 2 * c + h;
                             float v = 0.f;
                             if (tk < ntok) {
-                                const float gate = fminf(acc[j][h] * sg, a.clamp);
-                                const float up = fminf(fmaxf(acc[j][2 + h] * su, -a.clamp), a.clamp);
+                                const float gate = fminf(acc[sub][j][h] * sg, a.clamp);
+                                const float up = fminf(fmaxf(acc[sub][j][2 + h] * su, -a.clamp), a.clamp);
                                 v = gate / (1.f + __expf(-gate)) * up * (h ? wk1 : wk0);
                             }
                             buf[tk * 128 + col] = v;
@@ -1000,10 +1099,11 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
                         const float s0 = __ldg(rs + b * 16 + g), s1 = __ldg(rs + b * 16 + 8 + g);
 #pragma unroll
                         for (int h = 0; h < 2; ++h) {
-                            buf[(2 * c + h) * 256 + b * 16 + g] = __float2bfloat16_rn(acc[j][h] * s0);
-                            buf[(2 * c + h) * 256 + b * 16 + 8 + g] = __float2bfloat16_rn(acc[j][2 + h] * s1);
+                            buf[(sub * kTile + 2 * c + h) * 256 + b * 16 + g] = __float2bfloat16_rn(acc[sub][j][h] * s0);
+                            buf[(sub * kTile + 2 * c + h) * 256 + b * 16 + 8 + g] = __float2bfloat16_rn(acc[sub][j][2 + h] * s1);
                         }
                     }
+                }
                 }
                 if (int(threadIdx.x) < kT) s_einfo[es][threadIdx.x] = info;
                 math_sync();
@@ -1098,7 +1198,7 @@ __global__ void __launch_bounds__(kThreads, H20V2_CPS)
                 __syncwarp();
                 if (lane == 0) {
                     __threadfence_system();
-                    int *done = ctr + kCtrRowDone + (t - a.Town);
+                    int *done = ctr + a.ctr_row_done + (t - a.Town);
                     if (atomicAdd(done, 1) == nch - 1) {
                         *done = 0;
                         __threadfence_system();
@@ -1164,7 +1264,7 @@ exit_kernel:
             ctr[kCtrQueue] = 0;
             ctr[kCtrL2Done] = 0;
             ctr[kCtrCompact] = 0;
-            for (int el = 0; el < EL; ++el) ctr[kCtrL1 + el] = 0;
+            for (int i = 0; i < EL; ++i) ctr[kCtrL1 + i] = 0;
             __threadfence();
             ctr[kCtrExit] = 0;
         }
@@ -1173,24 +1273,28 @@ exit_kernel:
 
 // ------------------------------------------------------------------------------------------------ host
 namespace {
-struct State {
-    int rank = 0, world = 0, EL = 0, TCAP = 0, H = 0, I = 0, TOPK = 0;
-    size_t off_pool = 0, off_rflag = 0, off_comb = 0, off_cflag = 0, off_route = 0, off_rtflag = 0, total = 0;
-    void *local_alloc = nullptr;
-    void *peer_base[kMaxWorld] = {};
-    uint8_t *inter = nullptr;
-    float *inter_s = nullptr;
-    int *ctr = nullptr;
-    uint8_t *xd = nullptr;
-    float *xsd = nullptr;
+struct Workspace {
+    uint8_t *inter = nullptr, *xd = nullptr;
+    float *inter_s = nullptr, *xsd = nullptr;
     int *xsumd = nullptr, *inter_sum = nullptr;
     int4 *tinfo = nullptr;
     CUtensorMap tm_x, tm_inter;
+};
+struct State : Workspace {
+    int rank = 0, world = 0, EL = 0, TCAP = 0, H = 0, I = 0, TOPK = 0;
+    int tile_capacity = 0, ctr_row_done = 0, ctr_ints = 0, tokens_per_expert = 0;
+    size_t off_pool = 0, off_rflag = 0, off_comb = 0, off_cflag = 0, off_route = 0, off_rtflag = 0, total = 0;
+    void *local_alloc = nullptr;
+    void *peer_base[kMaxWorld] = {};
+    int *ctr = nullptr;
     int grid[kMaxNt + 1] = {};
+    // Tiny default n8 inputs retain main's compact allocation and TMA dimensions.
+    // The optional wide workspace keeps explicit n16/n32 overrides graph-safe.
+    Workspace wide;
 } g;
 }  // namespace
 
-static int dyn_smem(int) { return kStages * kStageBytes; }
+static int dyn_smem(int nt) { return (nt == 1 ? H20V2_STAGES : 3) * (kBlkBytes + nt * 1024); }
 // [rows][cols] E4M3, box = 8 rows x 128 B, 128B swizzle (the wgmma B operand of one K128 block)
 static CUtensorMap make_rows_map(void *base, int rows, int cols) {
     static PFN_cuTensorMapEncodeTiled_v12000 enc = nullptr;
@@ -1208,11 +1312,25 @@ static CUtensorMap make_rows_map(void *base, int rows, int cols) {
     TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", int(r));
     return m;
 }
-template <int NT>
+static void allocate_workspace(Workspace &w, size_t rows, int H, int I) {
+    CHECK_CUDA(cudaMalloc(&w.inter, rows * I));
+    CHECK_CUDA(cudaMalloc(&w.inter_s, rows * (I / 128) * 4));
+    CHECK_CUDA(cudaMalloc(&w.xd, rows * H));
+    CHECK_CUDA(cudaMalloc(&w.xsd, rows * (H / 128) * 4));
+    CHECK_CUDA(cudaMalloc(&w.tinfo, rows * sizeof(int4)));
+    if (H20V2_QOQ) {
+        CHECK_CUDA(cudaMalloc(&w.xsumd, rows * (H / 128) * 4));
+        CHECK_CUDA(cudaMalloc(&w.inter_sum, rows * (I / 128) * 4));
+    }
+    w.tm_x = make_rows_map(w.xd, int(rows), int(H));
+    w.tm_inter = make_rows_map(w.inter, int(rows), int(I));
+}
+
+template <int NT, bool WideCounts = false>
 static int grid_for(int sms, int H) {
-    CHECK_CUDA(cudaFuncSetAttribute(h20_v2_mega_moe_kernel<NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_smem(H)));
+    CHECK_CUDA(cudaFuncSetAttribute(h20_v2_mega_moe_kernel<NT, WideCounts>, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_smem(NT)));
     int occ = 0;
-    CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, h20_v2_mega_moe_kernel<NT>, kThreads, dyn_smem(H)));
+    CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, h20_v2_mega_moe_kernel<NT, WideCounts>, kThreads, dyn_smem(NT)));
     TORCH_CHECK(occ >= 1, "h20_v2: no resident CTA");
     return occ * sms;
 }
@@ -1220,14 +1338,29 @@ static size_t align_up(size_t v) { return (v + 255) & ~size_t(255); }
 
 torch::Tensor init(int64_t rank, int64_t world, int64_t EL, int64_t TCAP, int64_t H, int64_t I, int64_t TOPK) {
     TORCH_CHECK(world <= kMaxWorld && EL <= kMaxEl && TOPK <= kTopkMax, "world / experts / top-k out of range");
-    TORCH_CHECK(EL + world * TCAP * TOPK / kTile <= kMaxTiles, "too many expert tiles per call");
-    TORCH_CHECK(H % kRowsPerItem == 0 && (2 * I) % kRowsPerItem == 0 && H / 128 <= kMaxKb && I / 128 <= kMaxKb,
+    TORCH_CHECK(world > 0 && EL > 0 && TCAP > 0 && TCAP <= INT_MAX / kMaxWorld / kTopkMax && TOPK > 0,
+                "invalid workspace dimensions or token capacity beyond int32 indexing");
+    // Keep n8 rows compact with the original W * TCAP address arithmetic.
+    // EP8/EP16 node groups already satisfy this; smaller groups need capacity padding.
+    const int64_t capacity_alignment = kTile / std::gcd(world, int64_t(kTile));
+    TCAP = (TCAP + capacity_alignment - 1) / capacity_alignment * capacity_alignment;
+    // Every source token can visit at most TOPK local experts. Round each expert's last tile up.
+    const int64_t tiles = EL + world * TCAP * TOPK / kTile;
+    TORCH_CHECK(tiles < INT_MAX - kCtrTileX - TCAP && world * TCAP < INT_MAX / EL - 32,
+                "workspace indices exceed int32 range");
+    g.tile_capacity = int(tiles);
+    g.ctr_row_done = kCtrTileX + g.tile_capacity;
+    g.ctr_ints = g.ctr_row_done + int(TCAP);
+    g.tokens_per_expert = int((world * TCAP + 31) / 32 * 32);
+    TORCH_CHECK(H > 0 && I > 0 && H <= kMaxKb * 128 && I <= kMaxKb * 128 &&
+                H % kRowsPerItem == 0 && (2 * I) % kRowsPerItem == 0 && H / 128 <= kMaxKb && I / 128 <= kMaxKb,
                 "unsupported hidden / intermediate size");
     g.rank = int(rank), g.world = int(world), g.EL = int(EL), g.TCAP = int(TCAP), g.H = int(H), g.I = int(I),
     g.TOPK = int(TOPK);
-    const size_t rows = size_t(EL) * world * TCAP;
+    const bool tiny_capacity = world * TCAP < 32;
+    const size_t rows = size_t(EL) * (tiny_capacity ? world * TCAP : g.tokens_per_expert);
     size_t o = 0;
-    g.off_pool = o; o = align_up(o + rows * pool_rx(int(H)));
+    g.off_pool = o; o = align_up(o + size_t(EL) * world * TCAP * pool_rx(int(H)));
     g.off_rflag = o; o = align_up(o + size_t(world) * 4);
     g.off_comb = o; o = align_up(o + size_t(TCAP) * TOPK * H * 2);
     g.off_cflag = o; o = align_up(o + size_t(world) * 4);
@@ -1236,24 +1369,19 @@ torch::Tensor init(int64_t rank, int64_t world, int64_t EL, int64_t TCAP, int64_
     g.total = o;
     CHECK_CUDA(cudaMalloc(&g.local_alloc, g.total));
     CHECK_CUDA(cudaMemset(g.local_alloc, 0, g.total));
-    CHECK_CUDA(cudaMalloc(&g.inter, rows * I));
-    CHECK_CUDA(cudaMalloc(&g.inter_s, rows * (I / 128) * 4));
-    CHECK_CUDA(cudaMalloc(&g.xd, rows * H));
-    CHECK_CUDA(cudaMalloc(&g.xsd, rows * (H / 128) * 4));
-    CHECK_CUDA(cudaMalloc(&g.tinfo, rows * sizeof(int4)));
-    if (H20V2_QOQ) {
-        CHECK_CUDA(cudaMalloc(&g.xsumd, rows * (H / 128) * 4));
-        CHECK_CUDA(cudaMalloc(&g.inter_sum, rows * (I / 128) * 4));
-    }
-    g.tm_x = make_rows_map(g.xd, int(rows), int(H));
-    g.tm_inter = make_rows_map(g.inter, int(rows), int(I));
-    CHECK_CUDA(cudaMalloc(&g.ctr, kCtrInts * 4));
-    CHECK_CUDA(cudaMemset(g.ctr, 0, kCtrInts * 4));
+    allocate_workspace(g, rows, int(H), int(I));
+    CHECK_CUDA(cudaMalloc(&g.ctr, size_t(g.ctr_ints) * sizeof(int)));
+    CHECK_CUDA(cudaMemset(g.ctr, 0, size_t(g.ctr_ints) * sizeof(int)));
     int dev;
     CHECK_CUDA(cudaGetDevice(&dev));
     cudaDeviceProp prop;
     CHECK_CUDA(cudaGetDeviceProperties(&prop, dev));
-    g.grid[1] = grid_for<1>(prop.multiProcessorCount, int(H));
+    g.grid[1] = TCAP <= 65535 ? grid_for<1>(prop.multiProcessorCount, int(H))
+                               : grid_for<1, true>(prop.multiProcessorCount, int(H));
+    g.grid[2] = grid_for<2>(prop.multiProcessorCount, int(H));
+    g.grid[4] = grid_for<4>(prop.multiProcessorCount, int(H));
+    if (tiny_capacity)
+        allocate_workspace(g.wide, size_t(EL) * g.tokens_per_expert, int(H), int(I));
     cudaIpcMemHandle_t h;
     CHECK_CUDA(cudaIpcGetMemHandle(&h, g.local_alloc));
     auto t = torch::empty({int64_t(sizeof(h))}, torch::dtype(torch::kUInt8));
@@ -1273,11 +1401,11 @@ void open_peers(std::vector<torch::Tensor> handles) {
     }
 }
 
-std::vector<int64_t> grid_sizes() { return {g.grid[1]}; }
+std::vector<int64_t> grid_sizes() { return {g.grid[1], g.grid[2], g.grid[4]}; }
 
 std::vector<int64_t> counters() {
-    std::vector<int> h(kCtrInts);
-    CHECK_CUDA(cudaMemcpy(h.data(), g.ctr, kCtrInts * 4, cudaMemcpyDeviceToHost));
+    std::vector<int> h(g.ctr_ints);
+    CHECK_CUDA(cudaMemcpy(h.data(), g.ctr, size_t(g.ctr_ints) * sizeof(int), cudaMemcpyDeviceToHost));
     return std::vector<int64_t>(h.begin(), h.end());
 }
 
@@ -1307,6 +1435,8 @@ void run(torch::Tensor x, torch::Tensor x_sf, torch::Tensor topk_ids, torch::Ten
     a.xd = g.xd, a.xsd = g.xsd, a.tinfo = g.tinfo;
     a.xsumd = g.xsumd, a.inter_sum = g.inter_sum;
     a.ctr = g.ctr;
+    a.ctr_row_done = g.ctr_row_done;
+    a.tokens_per_expert = g.tokens_per_expert;
     TORCH_CHECK(!stamps.has_value() || H20V2_STAMPS, "stamps: build with DG_H20V2_DEFS=H20V2_STAMPS=1");
     a.stamps = stamps.has_value() ? reinterpret_cast<unsigned long long *>(stamps->data_ptr()) : nullptr;
     for (int w = 0; w < g.world; ++w) {
@@ -1324,15 +1454,30 @@ void run(torch::Tensor x, torch::Tensor x_sf, torch::Tensor topk_ids, torch::Ten
         a.gin = deep_gemm::H20Ep16Gin{reinterpret_cast<const void *>(gin[0]), reinterpret_cast<void *>(gin[1]),
                                       reinterpret_cast<uint8_t *>(gin[2]), uint32_t(gin[3]), uint32_t(a.Town),
                                       uint32_t(gin[4]), uint32_t(gin[5])};
-        TORCH_CHECK(a.Town <= int(gin[4]) && a.Town <= 256, "EP16: own rows exceed the window (or 256 signals)");
+        TORCH_CHECK(a.Town <= int(gin[4]), "EP16: own rows exceed the allocated window");
         a.T = 2 * a.Town;
     }
     TORCH_CHECK(a.T <= g.TCAP, "T exceeds TCAP");
     a.H = g.H, a.I = g.I, a.EL = g.EL, a.W = g.world, a.TOPK = g.TOPK, a.TCAP = g.TCAP, a.rank = g.rank;
     a.clamp = float(clamp);
-    TORCH_CHECK(tile_tokens <= 0 || tile_tokens == kTile, "tile_tokens: 8");
+    const float per_expert = float(a.T) * a.TOPK / a.EL;
+    const int nt = tile_tokens <= 0 ? (per_expert >= 32 ? 4 : per_expert >= 16 ? 2 : 1) : int(tile_tokens / kTile);
+    TORCH_CHECK((nt == 1 || nt == 2 || nt == 4) && (tile_tokens <= 0 || tile_tokens == nt * kTile),
+                "tile_tokens: 8, 16 or 32");
+    const Workspace &workspace = nt > 1 && g.wide.xd ? g.wide : static_cast<const Workspace &>(g);
+    a.inter = workspace.inter, a.inter_s = workspace.inter_s;
+    a.xd = workspace.xd, a.xsd = workspace.xsd, a.tinfo = workspace.tinfo;
+    a.xsumd = workspace.xsumd, a.inter_sum = workspace.inter_sum;
     auto stream = c10::cuda::getCurrentCUDAStream();
-    h20_v2_mega_moe_kernel<1><<<g.grid[1], kThreads, dyn_smem(g.H), stream>>>(a, g.tm_x, g.tm_inter);
+    switch (nt) {
+        case 4: h20_v2_mega_moe_kernel<4><<<g.grid[4], kThreads, dyn_smem(4), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        case 2: h20_v2_mega_moe_kernel<2><<<g.grid[2], kThreads, dyn_smem(2), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        default:
+            if (g.TCAP <= 65535)
+                h20_v2_mega_moe_kernel<1><<<g.grid[1], kThreads, dyn_smem(1), stream>>>(a, workspace.tm_x, workspace.tm_inter);
+            else
+                h20_v2_mega_moe_kernel<1, true><<<g.grid[1], kThreads, dyn_smem(1), stream>>>(a, workspace.tm_x, workspace.tm_inter);
+    }
     CHECK_CUDA(cudaGetLastError());
 }
 

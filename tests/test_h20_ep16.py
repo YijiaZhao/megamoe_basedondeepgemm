@@ -165,6 +165,8 @@ def main():
     p.add_argument("--weight-scale", type=float, default=0.05)
     p.add_argument("--activation-clamp", type=float, default=10.0)
     p.add_argument("--seeds", type=int, default=2)
+    p.add_argument("--routing", choices=["balanced", "concentrated", "random"], default="balanced")
+    p.add_argument("--tile-tokens", type=int, default=0, choices=[0, 8, 16, 32])
     p.add_argument("--iters", type=int, default=30)
     p.add_argument("--bf16-in", action="store_true", help="v2 QoQ EP8: bf16 input, quantised inside the launch")
     p.add_argument("--layers", type=int, default=1,
@@ -225,6 +227,14 @@ def main():
     kernel = deep_gemm.qoq_mega_moe_fused if qoq else deep_gemm.mxfp4_mega_moe_fused
 
     topk_idx, topk_w = balanced_routing(args.mode, rank, t, topk, local_experts, world, n_real, first)
+    if args.routing == "concentrated":
+        # All source ranks hit the same distinct experts on rank 0: worst-case local load.
+        topk_idx = torch.arange(topk, device="cuda", dtype=torch.int64).expand(t, topk).contiguous()
+        topk_idx[n_real:] = -1
+    elif args.routing == "random":
+        topk_idx = torch.rand(t, args.experts, device="cuda").topk(topk, dim=1).indices.contiguous()
+        topk_idx[n_real:] = -1
+
     # Weight bytes this launch must read: distinct experts hit on each rank x bytes per local expert
     idx_seen = torch.empty(t * world, topk, device="cuda", dtype=torch.int64)
     dist.all_gather_into_tensor(idx_seen, topk_idx)
@@ -241,7 +251,7 @@ def main():
         v2_fn = qoq_mega_moe_h20_v2 if qoq else mxfp4_mega_moe_h20_v2
 
         def forward(y, xq, xs, w=weights):
-            v2_fn(y, xq, xs, topk_idx, topk_w, *w, v2_buffer, activation_clamp=args.activation_clamp)
+            v2_fn(y, xq, xs, topk_idx, topk_w, *w, v2_buffer, activation_clamp=args.activation_clamp, tile_tokens=args.tile_tokens)
 
         node_kernel_only = forward
     elif args.mode == "ep16":
@@ -287,7 +297,7 @@ def main():
         def forward(y, xq, xs, w=weights):
             if args.bf16_in:
                 xq, xs = x_in["bf"], None
-            v2_fn(y, xq, xs, topk_idx, topk_w, *w, v2_buffer, activation_clamp=args.activation_clamp)
+            v2_fn(y, xq, xs, topk_idx, topk_w, *w, v2_buffer, activation_clamp=args.activation_clamp, tile_tokens=args.tile_tokens)
 
         node_kernel_only = forward
     else:
@@ -363,7 +373,7 @@ def main():
                       f"cos_min={cos.item():.6f} norm_ratio=[{nr_min[0].item():.4f},{nr_max[0].item():.4f}] "
                       f"max_abs={nr_max[1].item():.4g} -> {'PASS' if good else 'FAIL'}", flush=True)
 
-    if not args.skip_bench:
+    if not args.skip_bench and ok:
         torch.manual_seed(42 + rank)
         x_in["bf"] = torch.randn(t, H, device="cuda", dtype=torch.bfloat16)
         xq, xs = x_quant(x_in["bf"])
@@ -411,7 +421,7 @@ def main():
                 mbu = hit_bytes_total / (world * 4.0e12 * med_all.max().item() * 1e-6)
                 print(f"BENCH mode={args.mode} quant={args.quant} T={t} M={m_global} {label}: "
                       f"rank0_median={med.item():.1f}us max_rank_median={med_all.max().item():.1f}us "
-                      f"min_rank_median={med_all.min().item():.1f}us (iters={args.iters}, "
+                      f"min_rank_median={med_all.min().item():.1f}us routing={args.routing} tile_tokens={args.tile_tokens} (iters={args.iters}, "
                       f"{'cold L2' if layers == 1 else f'per layer of {layers} back-to-back, own weights'}) "
                       f"experts_hit={hit.numel()} weight_MB={hit_bytes_total / 1e6:.0f} "
                       f"MBU={100 * mbu:.1f}% (of {world} x 4.0 TB/s at max_rank)", flush=True)
@@ -435,7 +445,12 @@ def main():
                          list(STAMP_SLOTS), flush, align, rank, world)
         elif args.stamps and args.impl == "v2":
             # v2 kernel stamps (thread 0 of every CTA, globaltimer ns; see sm90_fp4_mega_moe_h20_v2.cu)
-            grid = v2_buffer.ext.grid_sizes()[0]
+            # Match the selected specialization; T is doubled for the two-node kernel.
+            local_el = args.experts // world
+            expected_per_expert = t * (2 if args.mode == "ep16" else 1) * topk / local_el
+            tile = args.tile_tokens or (32 if expected_per_expert >= 32 else 16 if expected_per_expert >= 16 else 8)
+            grids = v2_buffer.ext.grid_sizes()
+            grid = grids[{8: 0, 16: 1, 32: 2}[tile]]
             st = torch.zeros(grid * 16, dtype=torch.int64, device="cuda")
             meds = []
             for _ in range(10):
@@ -446,10 +461,10 @@ def main():
                 if layers > 1:  # steady state: stamps of the middle layer of the back-to-back sequence
                     for li, w in enumerate(layer_weights):
                         v2_fn(y, xq, xs, topk_idx, topk_w, *w, v2_buffer, activation_clamp=args.activation_clamp,
-                              stamps=st if li == layers // 2 else None)
+                              tile_tokens=args.tile_tokens, stamps=st if li == layers // 2 else None)
                 else:
                     v2_fn(y, xq, xs, topk_idx, topk_w, *weights, v2_buffer,
-                                      activation_clamp=args.activation_clamp, stamps=st)
+                                      activation_clamp=args.activation_clamp, tile_tokens=args.tile_tokens, stamps=st)
                 torch.cuda.synchronize()
                 v = st.view(grid, 16).double()
                 t0 = v[:, 0].min()

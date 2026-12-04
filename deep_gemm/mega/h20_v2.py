@@ -43,6 +43,8 @@ def _ext(gin_type: int = 0, qoq: bool = False):
 
 class H20V2Buffer:
     """Symmetric P2P buffer: pools for `num_max_tokens_per_rank` tokens from every rank, combine slots, flags.
+    Counter storage grows with token capacity; expert-local rows are padded for 32-token work items.
+    Capacity is bounded by available memory and index representation, not a fixed expert-tile count.
     EP16 (`H20V2EP16`): `group` is the node's 8 ranks, `num_experts` the node's, the rows per rank 2T."""
 
     def __init__(self, group, num_experts: int, num_max_tokens_per_rank: int, topk: int, hidden: int,
@@ -111,7 +113,7 @@ class H20V2EP16:
     def __init__(self, world_group, node_group, num_experts: int, t: int, topk: int, hidden: int, intermediate: int,
                  quant: str = 'mxfp4'):
         from .ep16 import _gin_session
-        assert world_group.size() == 16 and node_group.size() == 8 and num_experts % 16 == 0 and t <= 256
+        assert world_group.size() == 16 and node_group.size() == 8 and num_experts % 16 == 0 and t > 0
         self.rank = world_group.rank()
         self.node = self.rank // 8
         local = self.rank % 8
@@ -125,7 +127,7 @@ class H20V2EP16:
         contexts = int(os.environ.get('DG_EP16_GIN_CONTEXTS', '4'))
         row = hidden + hidden // 128 * 4 + topk * 12
         nbytes = 2 * t * row + 2 * t * hidden * 2 + 16  # layout/h20_ep16_gin.cuh (+ epoch, send counter)
-        self._gin = (session, session.create(comm, self.node, 2, nbytes, contexts))
+        self._gin = (session, session.create(comm, self.node, 2, nbytes, contexts, t))
         base, win, dev_comm, ctx, gin_type = (int(v) for v in session.info(self._gin[1]))
         assert ctx >= 1 and gin_type in (2, 3), f'NCCL GIN type {gin_type}: needs proxy (2) or GDAKI (3)'
         self.rail = rail

@@ -9,13 +9,12 @@
 #include <nccl_device.h>
 #include <torch/extension.h>
 
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
 namespace {
-
-constexpr int kGinSignals = 1 + 256;  // sm90_fp4_mega_moe_h20_fused.cuh: input rows + one per combined row (<= 256)
 
 void check_nccl(ncclResult_t rc, const char *what) {
     TORCH_CHECK(rc == ncclSuccess, what, " failed: ", ncclGetErrorString(rc));
@@ -44,8 +43,9 @@ struct Session {
 }  // namespace
 
 // collective over the communicator; returns a handle for the calls below
-int64_t create(int64_t comm_ptr, int64_t rank, int64_t world, int64_t num_bytes, int64_t gin_contexts) {
+int64_t create(int64_t comm_ptr, int64_t rank, int64_t world, int64_t num_bytes, int64_t gin_contexts, int64_t max_tokens) {
     TORCH_CHECK(comm_ptr != 0, "null NCCL communicator");
+    TORCH_CHECK(max_tokens > 0 && max_tokens < INT_MAX, "invalid signal capacity");
     auto *s = new Session();
     try {
         s->comm = reinterpret_cast<ncclComm_t>(comm_ptr);
@@ -62,7 +62,7 @@ int64_t create(int64_t comm_ptr, int64_t rank, int64_t world, int64_t num_bytes,
         std::memset(&req, 0, sizeof(req));
         req.ginForceEnable = true;
         req.ginContextCount = static_cast<int>(gin_contexts);
-        req.ginSignalCount = kGinSignals;
+        req.ginSignalCount = int(max_tokens) + 1;
         check_nccl(ncclDevCommCreate(s->comm, &req, &s->host_dev_comm), "ncclDevCommCreate");
         s->dev_comm_created = true;
         check_cuda(cudaMalloc(&s->dev_comm, sizeof(ncclDevComm)), "cudaMalloc");
@@ -94,7 +94,8 @@ void destroy(int64_t handle) {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("create", &create);
+    m.def("create", &create, pybind11::arg("comm_ptr"), pybind11::arg("rank"), pybind11::arg("world"),
+          pybind11::arg("num_bytes"), pybind11::arg("gin_contexts"), pybind11::arg("max_tokens") = 256);
     m.def("info", &info);
     m.def("destroy", &destroy);
 }
