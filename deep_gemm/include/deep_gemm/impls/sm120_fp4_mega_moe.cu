@@ -1809,9 +1809,11 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
             // costs more than the wider item from e 16: 32-token items there (EP16 / EP32, CX8 and HLJ hosts; the H 4096
             // shapes gain nothing from them; the docs' "Tokens per item"). Beyond 16 ranks 32-token items also from e 48
             // (I >= 2048): 64-token items hold the NIC peers' FC2 partials back longer (HLJ EP32, 64-256 tokens per rank)
-            if (a.W <= 8) {
-                if (a.I >= 2048) nt = e <= 8.f ? 1 : e < 16.f ? 2 : e < 32.f ? 4 : 8;
-                else nt = e < 16.f ? 1 : e < 48.f ? 2 : 8;
+            if (a.W <= 8) {  // 32-token items up to e 96 (EP8, HLJ and .20: 2-9 % faster than 64 / 16 at e 20-64); the
+                // I 1280 shape with every peer over P2P (.20) keeps 16 up to e 48 there
+                if (a.I >= 2048) nt = e <= 8.f ? 1 : e < 16.f ? 2 : e < 96.f ? 4 : 8;
+                else if (a.gin.mask) nt = e < 10.f ? 1 : e < 20.f ? 2 : e < 96.f ? 4 : 8;
+                else nt = e < 10.f ? 1 : e < 48.f ? 2 : 8;
             } else {
                 // up to 16 ranks 32-token items also for H 4096 from e 32 and for the I 1280 shape at e 40-96 (HLJ EP16:
                 // 2-16 % faster than 16 / 64 there)
