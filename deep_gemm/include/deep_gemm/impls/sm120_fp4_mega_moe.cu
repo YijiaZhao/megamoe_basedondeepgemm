@@ -1813,8 +1813,14 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
                 if (a.I >= 2048) nt = e <= 8.f ? 1 : e < 16.f ? 2 : e < 32.f ? 4 : 8;
                 else nt = e < 16.f ? 1 : e < 48.f ? 2 : 8;
             } else {
-                if (a.I >= 2048) nt = e <= 12.f ? 1 : e < 16.f ? 2 : e < 48.f ? (a.H >= 5120 ? 4 : 2) : a.W > 16 ? 4 : 8;
-                else nt = e < 32.f ? 1 : e < 96.f ? 2 : 8;
+                // up to 16 ranks 32-token items also for H 4096 from e 32 and for the I 1280 shape at e 40-96 (HLJ EP16:
+                // 2-16 % faster than 16 / 64 there)
+                if (a.I >= 2048)
+                    nt = e <= 12.f ? 1
+                         : e < 16.f ? 2
+                         : e < 48.f ? (a.H >= 5120 || (a.W <= 16 && e >= 32.f) ? 4 : 2)
+                         : a.W > 16 || a.H < 5120 ? 4 : 8;
+                else nt = e < 32.f ? 1 : e < 96.f ? (a.W <= 16 && e >= 40.f ? 4 : 2) : 8;
             }
         } else {
             // W4A4: an empirical default, not the optimum. Swept on 6000D (two CX8 hosts), cold L2, balanced routing,
