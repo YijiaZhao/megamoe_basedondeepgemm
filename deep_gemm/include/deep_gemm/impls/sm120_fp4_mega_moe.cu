@@ -1785,11 +1785,11 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
                     g.st_row, g.st_comb, g.off_rrow, reinterpret_cast<int *>(b + g.st_route), b + g.st_row,
                     b + g.off_rrow, reinterpret_cast<__nv_bfloat16 *>(b + g.st_comb),
                     reinterpret_cast<__nv_bfloat16 *>(b + g.off_rcomb), reinterpret_cast<int *>(b + g.st_cidx)};
-        // W4A8: a buffer of at most 256 tokens per rank posts on and polls the session's first 2 contexts only. A signal
-        // is the sum over the contexts, so 2 are half the loads per poll: 1-3 % faster at 2-64 tokens per rank, within
-        // 1 % at 128-256 (HLJ EP8 / 16 / 32); larger buffers keep them all. Every rank has the same TCAP, so both ends
-        // of a pair agree
-        if (kA8 && g.TCAP <= 256 && a.gin.nctx > 2) a.gin.nctx = 2;
+        // a buffer of at most 256 tokens per rank posts on and polls the session's first 2 contexts only. A signal is
+        // the sum over the contexts, so 2 are half the loads per poll: W4A8 1-3 % faster at 2-64 tokens per rank, W4A4
+        // 0.5-5 % at 2-256 (HLJ EP8 / 16 / 32); larger buffers keep them all. Every rank has the same TCAP, so both
+        // ends of a pair agree
+        if (g.TCAP <= 256 && a.gin.nctx > 2) a.gin.nctx = 2;
     }
     a.T = int(x.size(0));
     TORCH_CHECK(a.T <= g.TCAP, "T exceeds TCAP");
