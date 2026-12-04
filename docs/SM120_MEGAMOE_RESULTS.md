@@ -193,7 +193,7 @@ README shape (H 3840, I 1280, 384 experts, top-8):
 
 The same 8x RTX 6000D host type throughout (GPUs in pairs behind a ConnectX-8's PCIe switch, 4 ConnectX-8 / 8 ports
 of 400 Gb/s): EP8 on 10.6.142.6, EP16 on 10.6.142.1 (node rank 0) + 10.6.142.6 (the 40-token rows on HLJ GPU043 + 044, the same
-host type and topology), EP32 on four HLJ hosts (GPU043-046).
+host type and topology; the 256-token rows: EP8 on HLJ GPU043, EP16 on GPU043 + 044), EP32 on four HLJ hosts (GPU043-046).
 `'lsa_where_reachable'`: the 3 peers of a rank's own CPU socket over P2P, every other rank over the NIC (GIN;
 `NCCL_IB_HCA` unset). Container `rhrh1234/glm53-dynamo:pd-cu130-rdma-flexible-20261114` with NCCL 2.32.3 preloaded
 ([NCCL version](#nccl-version)), `NCCL_IB_TC` the ports' lossless class (96 on .1 / .6, 160 on the HLJ hosts;
@@ -215,6 +215,7 @@ GLM-5.3-Flash (H 4096, I 2048, 256 experts, top-8):
 | 128 | 509.6 | 405.4 | 403.6 | 533.8 | 416.3 | 407.9 | 548.1 | 430.0 | 422.7 |
 | 192 | 570.4 | 524.9 | 537.5 | 595.5 | 540.7 | 553.5 | 631.6 | 588.1 | 569.3 |
 | 224 | 582.5 | 544.3 | 569.4 | 605.4 | 564.6 | 589.1 | 670.1 | 627.4 | 646.7 |
+| 256 | 613.9 | 580.6 | 624.6 | 638.3 | 594.3 | 626.5 | 682.8 | 647.5 | 686.4 |
 
 DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6):
 
@@ -231,6 +232,7 @@ DeepSeek-V4.1-Flash (H 5120, I 2304, 384 experts, top-6):
 | 128 | 833.6 | 547.7 | 426.7 | 903.6 | 573.4 | 436.2 | 859.4 | 552.0 | 454.5 |
 | 192 | 870.1 | 595.6 | 559.6 | 934.6 | 616.0 | 580.4 | 894.3 | 642.5 | 560.9 |
 | 224 | 887.2 | 612.4 | 593.9 | 948.7 | 636.3 | 615.1 | 911.3 | 677.1 | 654.1 |
+| 256 | 923.2 | 625.9 | 614.9 | 985.3 | 650.9 | 629.4 | 1005.1 | 677.1 | 650.5 |
 
 DeepSeek-V4-Flash (H 4096, I 2048, 256 experts, top-6):
 
@@ -247,6 +249,7 @@ DeepSeek-V4-Flash (H 4096, I 2048, 256 experts, top-6):
 | 128 | 476.2 | 373.0 | 345.9 | 492.4 | 383.0 | 351.5 | 490.8 | 401.0 | 371.2 |
 | 192 | 534.6 | 487.2 | 448.3 | 561.4 | 510.4 | 458.1 | 577.0 | 549.0 | 493.0 |
 | 224 | 546.3 | 497.4 | 478.8 | 571.8 | 517.0 | 489.0 | 603.2 | 564.8 | 551.7 |
+| 256 | 557.1 | 514.8 | 539.1 | 580.4 | 533.3 | 551.4 | 619.5 | 577.2 | 571.9 |
 
 README shape (H 3840, I 1280, 384 experts, top-8):
 
@@ -263,6 +266,7 @@ README shape (H 3840, I 1280, 384 experts, top-8):
 | 128 | 462.6 | 365.1 | 379.6 | 487.5 | 378.4 | 377.2 | 503.4 | 400.2 | 416.5 |
 | 192 | 507.6 | 430.0 | 470.2 | 528.1 | 434.8 | 466.9 | 553.2 | 491.2 | 508.4 |
 | 224 | 560.5 | 508.8 | 544.3 | 574.3 | 514.8 | 553.6 | 640.0 | 564.7 | 577.3 |
+| 256 | 529.5 | 581.9 | 590.4 | 559.8 | 566.5 | 595.4 | 652.1 | 624.0 | 640.5 |
 
 
 At 2-64 tokens per rank the call is the read of the active experts' weights from DRAM plus the routing / row / combine

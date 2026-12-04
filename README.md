@@ -437,8 +437,9 @@ locked at 2430 MHz, slowest rank), this README's shape (H3840), µs per layer:
 | 64 | 449.7 | 343.2 | 309.3 | 427.7 | 311.1 | 273.6 |
 | 128 | 503.4 | 400.2 | 416.5 | 462.6 | 365.1 | 379.6 |
 | 224 | 640.0 | 564.7 | 577.3 | 560.5 | 508.8 | 544.3 |
+| 256 | 652.1 | 624.0 | 640.5 | 529.5 | 581.9 | 590.4 |
 
-Every point (1-224 tokens per rank), NVFP4 and the other three shapes:
+Every point (1-256 tokens per rank), NVFP4 and the other three shapes:
 [docs/SM120_MEGAMOE_RESULTS.md](docs/SM120_MEGAMOE_RESULTS.md#r6kd-cx8aas-hosts-ep8--ep16--ep32).
 
 ## Relevant source files
