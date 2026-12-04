@@ -306,8 +306,8 @@ __device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
 constexpr int kXRowB = 256 / kXB;   // one token row's bytes per K256 step
 constexpr int kXPad = kXRowB + 16;  // stage row stride
 __host__ __device__ constexpr int xstages(int nt) {
-    // W4A4 32-token items (two CTAs per SM) measured ~2% slower with it on 6000D: off there
-    return SM120_XRING ? (nt >= 8 ? (kA8 ? 3 : 4) : nt >= 4 && kA8 ? 3 : 0) : 0;
+    // W4A4 32-token items too: they are the EP16 width at e >= 32 for H 4096 (HLJ: 2-12 % faster than 64-token items)
+    return SM120_XRING ? (nt >= 8 ? (kA8 ? 3 : 4) : nt >= 4 ? 3 : 0) : 0;
 }
 __host__ __device__ constexpr int xring_bytes(int nt) { return xstages(nt) * nt * kTile * kXPad; }
 struct XRing {
@@ -1827,7 +1827,13 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
                 if (a.I >= 2048) nt = e <= 8.f ? 1 : e < 16.f ? 2 : e < 32.f ? 4 : 8;
                 else nt = e < 16.f ? 1 : e < 48.f ? 2 : 4;
             } else {
-                if (a.I >= 2048) nt = e <= 8.f ? 1 : 8;
+                // beyond 8 ranks, H 4096: 16-token items up to e 32, then up to 16 ranks 32-token items from e 36 (64 at
+                // e 32-36: 1.5 % faster there), beyond 16 ranks 16 up to e 80; experts of H >= 5120: 16 below e 16, 32
+                // below e 32 (HLJ EP16 / EP32 sweeps, 2-12 % faster than 64-token items there)
+                if (a.I >= 2048)
+                    nt = e <= 8.f ? 1
+                         : a.H >= 5120 ? (e < 16.f ? 2 : e < 32.f ? 4 : 8)
+                                       : e < 32.f ? 2 : a.W <= 16 ? (e < 36.f ? 8 : 4) : e < 80.f ? 2 : 8;
                 else nt = e < 16.f ? 1 : 2;
             }
         }
