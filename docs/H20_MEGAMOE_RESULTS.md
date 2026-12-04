@@ -1,101 +1,86 @@
 # H20 MegaMoE results (8x H20-3e)
 
-Latest Flash-shape EP8 results are listed first. Historical measurements retain their own methods and dates.
+Latest results: **2026-12-04**, final H20 implementation.
 Back to the [README](../README.md); Blackwell results: [B200_MEGAMOE_RESULTS.md](B200_MEGAMOE_RESULTS.md).
 
-## Flash model shapes: EP8 QoQ / MXFP4 / GCMoE (2026-12-03)
+## Latest four-shape EP8 results (2026-12-04)
 
-Eight H20-3e GPUs, 1830 MHz clock setting, NVLink P2P, synthetic balanced routing.
-**T = tokens per rank; global M = 8T**, before top-k expansion. All ranks have real tokens in this sweep;
-there are no 0-token padding rows. These are routed MoE operator measurements, not full-model inference;
-frontend routing and shared experts are excluded. Units: microseconds, lower is better.
+H20 EP8, 1830 MHz; all timings in microseconds (lower is better). **T = tokens per rank; global M = 8T.**
+One operator per CUDA graph, cold L2, 30 samples, maximum of per-rank medians, balanced synthetic routing.
+QoQ uses INT8 input; MXFP4 uses FP8 input. GCMoE W4A8 uses FP4 weights and FP8 activations.
+Frontend and shared experts are excluded. All 72 QoQ/MXFP4 points passed two correctness seeds;
+all 36 GCMoE timings were newly collected, without a new independent correctness verdict.
+Every measurement passed pre/post GPU-idle checks. These are automatic tile-selection results.
 
-QoQ uses int8 activations; MXFP4 uses FP8 activations. GCMoE is the external
-`gc_moe.sm90_fp8_fp4_gc_moe` FP8/FP4 operator (the run wrapper identifies upstream `b731747`;
-package version `0.7.0+local`, source hash retained in the data).
-GCMoE is **not the customer's baseline**. No customer measurements for these three shapes were supplied.
-The implementations use their own quantization/reference paths and generated inputs, not identical tensors.
+EP16 was not remeasured for this revision. Its columns are reserved in the same four tables; “—” means unmeasured.
+The earlier customer eight-layer/BF16-input protocol is different and must not be directly compared with this sweep.
 
-Each timed CUDA graph contains one operator call, with cold L2 before each replay; 30 samples per rank,
-maximum of per-rank medians. Our harness uses a 256 MiB flush and an all-reduce before replay,
-three discarded timed replays, and the upper middle sample as median. GCMoE uses its benchmark's
-flush/barrier path, 10 warmups and `inner_iters=1`; its reported slowest-rank median is used directly.
-These tables must not be mixed with the eight-layer, independent-weight H4096/I1536 customer-shape tables below.
-GLM QoQ T=1–128 was retained from the initial .8 run; the remaining successful points were collected on .7.
-The campaign checks GPU idleness before and after runs; the retained per-point logs do not contain full GPU telemetry.
+#### H4096 / I1536 / E640 / top-8 (customer shape)
 
-**Validation:** all 52 successful QoQ/MXFP4 points have `VERIFY ... -> PASS` (seed 0) before `BENCH`.
-The 27 GCMoE timings are benchmark results; this sweep contains no separate numerical correctness verdict for GCMoE.
-GLM T=256 fails our kernel's expert-tile capacity check in both formats, so it has no latency value.
-The sweep is finished with that limitation; EP16 for these three model shapes is not included.
+| Tokens/rank T | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE W4A8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 60.2 | 72.1 | 92.0 | — | — | — |
+| 2 | 89.5 | 94.7 | 110.7 | — | — | — |
+| 4 | 130.0 | 158.0 | 185.5 | — | — | — |
+| 8 | 224.5 | 268.4 | 293.3 | — | — | — |
+| 16 | 274.4 | 328.5 | 354.7 | — | — | — |
+| 32 | 277.9 | 332.6 | 353.8 | — | — | — |
+| 64 | 289.1 | 342.9 | 358.7 | — | — | — |
+| 128 | 490.4 | 632.3 | 413.0 | — | — | — |
+| 256 | 684.2 | 778.0 | 620.2 | — | — | — |
 
-Machine-readable values, source-file hashes, VERIFY/BENCH excerpts and GCMoE per-rank medians:
-[EP8 evidence](results/h20_flash_ep8_20261203.json).
+#### GLM-5.3-Flash — H4096 / I2048 / E256 / top-8
 
-### GLM-5.3-Flash
+| Tokens/rank T | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE W4A8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 67.5 | 81.9 | 95.1 | — | — | — |
+| 2 | 99.9 | 119.4 | 137.5 | — | — | — |
+| 4 | 163.5 | 189.9 | 212.9 | — | — | — |
+| 8 | 165.7 | 192.0 | 214.1 | — | — | — |
+| 16 | 169.6 | 196.1 | 218.8 | — | — | — |
+| 32 | 175.5 | 202.0 | 220.9 | — | — | — |
+| 64 | 217.6 | 241.2 | 257.4 | — | — | — |
+| 128 | 363.3 | 342.7 | 371.8 | — | — | — |
+| 256 | 672.8 | 634.1 | 652.2 | — | — | — |
 
-H4096 / I2048 / E256 / top-8.
+#### DeepSeek-V4.1-Flash — H5120 / I2304 / E384 / top-6
 
-| Tokens/rank T | Global M | QoQ (int8 in) | MXFP4 (FP8 in) | GCMoE (FP8/FP4) |
-|---:|---:|---:|---:|---:|
-| 1 | 8 | 67.9 | 81.6 | 94.9 |
-| 2 | 16 | 99.7 | 119.1 | 135.1 |
-| 4 | 32 | 163.7 | 189.9 | 211.6 |
-| 8 | 64 | 165.1 | 192.4 | 234.0 |
-| 16 | 128 | 169.5 | 194.8 | 216.9 |
-| 32 | 256 | 175.5 | 202.6 | 224.3 |
-| 64 | 512 | 280.4 | 354.1 | 259.9 |
-| 128 | 1024 | 508.6 | 659.5 | 372.3 |
-| 256 | 2048 | Unsupported | Unsupported | 653.4 |
+| Tokens/rank T | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE W4A8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 83.6 | 93.7 | 108.9 | — | — | — |
+| 2 | 124.7 | 150.2 | 165.2 | — | — | — |
+| 4 | 211.3 | 253.5 | 281.0 | — | — | — |
+| 8 | 300.2 | 357.1 | 392.6 | — | — | — |
+| 16 | 303.7 | 360.4 | 396.0 | — | — | — |
+| 32 | 310.7 | 366.9 | 387.3 | — | — | — |
+| 64 | 530.3 | 683.7 | 438.4 | — | — | — |
+| 128 | 724.1 | 831.5 | 550.1 | — | — | — |
+| 256 | 1265.9 | 1167.2 | 893.7 | — | — | — |
 
-### DeepSeek-V4.1-Flash
+#### DeepSeek-V4-Flash — H4096 / I2048 / E256 / top-6
 
-H5120 / I2304 / E384 / top-6.
+| Tokens/rank T | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE W4A8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 66.7 | 80.4 | 93.1 | — | — | — |
+| 2 | 99.1 | 118.7 | 136.4 | — | — | — |
+| 4 | 162.4 | 189.2 | 213.2 | — | — | — |
+| 8 | 164.8 | 191.6 | 215.9 | — | — | — |
+| 16 | 168.5 | 194.6 | 215.7 | — | — | — |
+| 32 | 174.8 | 201.8 | 220.5 | — | — | — |
+| 64 | 278.5 | 350.9 | 249.0 | — | — | — |
+| 128 | 386.8 | 436.2 | 332.4 | — | — | — |
+| 256 | 668.5 | 629.6 | 645.3 | — | — | — |
 
-| Tokens/rank T | Global M | QoQ (int8 in) | MXFP4 (FP8 in) | GCMoE (FP8/FP4) |
-|---:|---:|---:|---:|---:|
-| 1 | 8 | 83.6 | 93.4 | 115.2 |
-| 2 | 16 | 124.2 | 149.9 | 170.5 |
-| 4 | 32 | 211.1 | 254.1 | 283.7 |
-| 8 | 64 | 299.7 | 359.1 | 397.9 |
-| 16 | 128 | 303.8 | 360.3 | 396.8 |
-| 32 | 256 | 310.6 | 367.3 | 391.3 |
-| 64 | 512 | 530.4 | 683.7 | 440.3 |
-| 128 | 1024 | 768.1 | 1006.5 | 552.4 |
-| 256 | 2048 | 1486.2 | 1965.4 | 898.3 |
+The implementation uses token-capacity-sized counters and 8/16/32-token compute tiles.
+Small inputs retain compact n8 workspaces; explicit wider-tile overrides use preallocated padded storage.
+Capacity remains bounded by available memory and index representation. EP16 changes are not runtime-validated by this EP8 sweep.
 
-### DeepSeek-V4-Flash
+Kernel SHA256: `6b23bfe388479b15b94679788b2edeb3faaa560eeade3b07a6048c33b388fdb8`.
+[Raw final-version and GCMoE results](results/h20_ep8_final_20261204.json).
 
-H4096 / I2048 / E256 / top-6.
+---
 
-| Tokens/rank T | Global M | QoQ (int8 in) | MXFP4 (FP8 in) | GCMoE (FP8/FP4) |
-|---:|---:|---:|---:|---:|
-| 1 | 8 | 66.7 | 80.5 | 97.0 |
-| 2 | 16 | 99.5 | 118.2 | 141.4 |
-| 4 | 32 | 162.9 | 189.3 | 218.5 |
-| 8 | 64 | 165.1 | 192.2 | 221.1 |
-| 16 | 128 | 169.5 | 194.9 | 223.8 |
-| 32 | 256 | 174.9 | 201.5 | 226.7 |
-| 64 | 512 | 277.6 | 352.8 | 257.2 |
-| 128 | 1024 | 507.6 | 656.6 | 334.2 |
-| 256 | 2048 | 967.0 | 1277.2 | 651.3 |
-
-QoQ and MXFP4 are faster than GCMoE at all measured T=1–32 points; GCMoE is faster at T=64–256
-where our kernels have valid results. This crossover applies to this synthetic sweep, not arbitrary model routing.
-
-Reproduce our side from the repo root on eight idle GPUs with clocks set to 1830 MHz:
-
-```bash
-# GLM example, T=8 (global M=64); use --quant mxfp4 for MXFP4.
-torchrun --standalone --nproc-per-node 8 tests/test_h20_ep16.py --mode ep8 --impl v2 \
-  --quant qoq --hidden 4096 --intermediate 2048 --experts 256 --topk 8 \
-  --global-tokens 64 --seeds 1 --iters 30 --layers 1
-# DSV4.1: H5120 I2304 E384 top6; DSV4: H4096 I2048 E256 top6.
-```
-
-The external GCMoE run used `GC_BALANCED=1`, `benchmark_sm90_gc_moe_bal.py --gc-only`,
-`--inner-iters 1`, and `--num-tokens-per-rank-list 1,2,4,8,16,32,64,128,256` with each shape above.
-That external modified benchmark is not shipped in this repository; the archived statistics identify the measured package.
+**Historical measurements below use earlier revisions and their own protocols. They are not measurements of the current implementation.**
 
 ## Performance results (2026-09-13)
 
