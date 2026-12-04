@@ -71,11 +71,6 @@
 #define H20V2_SMALL_PIPE 1
 #endif
 
-// Experimental row serialization; disabled by default.
-#ifndef H20V2_ROW_SERIAL
-#define H20V2_ROW_SERIAL 0
-#endif
-
 #ifndef H20V2_QOQ
 #define H20V2_QOQ 0  // QServe W4A8 (QoQ): uint4 codes + per (row, K128) zero point z / scale s2, int8 activations
 #endif
@@ -364,7 +359,7 @@ __device__ __forceinline__ void item_gemm(float (&fin)[NT][2][4], int KB, const 
         }
         bar_wait(full + d, ph);
         const uint8_t *sl = ring + d * (kBlkBytes + NT * 1024);
-        constexpr int kRowGroups = H20V2_ROW_SERIAL && NT > 1 ? 1 : 2;
+        constexpr int kRowGroups = 2;
 #pragma unroll
         for (int row_base = 0; row_base < 2; row_base += kRowGroups) {
             uint4 w[kRowGroups][2];
@@ -1437,7 +1432,7 @@ void run(torch::Tensor x, torch::Tensor x_sf, torch::Tensor topk_ids, torch::Ten
     a.ctr = g.ctr;
     a.ctr_row_done = g.ctr_row_done;
     a.tokens_per_expert = g.tokens_per_expert;
-    TORCH_CHECK(!stamps.has_value() || H20V2_STAMPS, "stamps: build with DG_H20V2_DEFS=H20V2_STAMPS=1");
+    TORCH_CHECK(!stamps.has_value() || H20V2_STAMPS, "phase stamps require a developer build with H20V2_STAMPS=1");
     a.stamps = stamps.has_value() ? reinterpret_cast<unsigned long long *>(stamps->data_ptr()) : nullptr;
     for (int w = 0; w < g.world; ++w) {
         uint8_t *b = static_cast<uint8_t *>(g.peer_base[w]);

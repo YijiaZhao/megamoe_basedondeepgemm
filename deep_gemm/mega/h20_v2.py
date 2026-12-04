@@ -1,6 +1,6 @@
 # H20 decode MegaMoE on the SM120 kernel's dataflow (several independent CTAs per SM, epoch flags, no cross-rank
 # barriers): kernel `include/deep_gemm/impls/sm90_fp4_mega_moe_h20_v2.cu`, a torch extension built on first use for
-# sm_90a (DG_H20V2_CPS CTAs per SM, DG_H20V2_STAGES weight slots per CTA). Weights: the fused MXFP4 tiles of `transform_mxfp4_weights_for_mega_moe_fused` (dense tiles, row factors);
+# sm_90a (2 CTAs per SM, 4 weight slots per CTA). Weights: the fused MXFP4 tiles of `transform_mxfp4_weights_for_mega_moe_fused` (dense tiles, row factors);
 # inputs: E4M3 rows with one fp32 scale per 128 (per_token_cast_to_fp8(gran_k=128)), int64 top-k ids, fp32 weights.
 # EP over NVLink P2P (cudaIpc), one buffer per process.
 
@@ -18,19 +18,16 @@ _KEY = {}
 def _ext(gin_type: int = 0, qoq: bool = False):
     # gin_type: the NCCL GIN type of the rail communicator (2 proxy, 3 GDAKI) for the EP16 build, 0 = EP8 (P2P only);
     # qoq: the QServe W4A8 build (uint4 codes + per K128 z / s2, int8 activations)
-    cps, stages = int(os.environ.get('DG_H20V2_CPS', '2')), int(os.environ.get('DG_H20V2_STAGES', '4'))
-    lag, pfl2 = int(os.environ.get('DG_H20V2_LAG', '2')), int(os.environ.get('DG_H20V2_PFL2', '0'))
-    defs = os.environ.get('DG_H20V2_DEFS', '').split()  # extra macros, e.g. "H20V2_STAMPS=1"
-    key = (cps, stages, lag, pfl2, gin_type, qoq, tuple(defs))
+    # Production configuration is fixed to the validated H20 defaults.
+    key = (gin_type, qoq)
     if key not in _EXT:
         from torch.utils.cpp_extension import load
-        name = f'h20_v2_mega_moe_c{cps}_s{stages}_l{lag}_p{pfl2}' + (f'_gin{gin_type}' if gin_type else '') + \
-            ('_qoq' if qoq else '') + ''.join('_' + d.replace('H20V2_', '').replace('=', '').lower() for d in defs)
+        name = 'h20_mega_moe_fixed' + (f'_gin{gin_type}' if gin_type else '') + ('_qoq' if qoq else '')
         build_dir = os.path.join(os.path.expanduser('~'), '.deep_gemm', 'h20_v2', name)
         os.makedirs(build_dir, exist_ok=True)
         include = [os.path.join(_ROOT, 'include')]
-        flags = ['-gencode=arch=compute_90a,code=sm_90a', '-O3', '-std=c++17', '--use_fast_math', f'-DH20V2_CPS={cps}',
-                 f'-DH20V2_STAGES={stages}', f'-DH20V2_LAG={lag}', f'-DH20V2_PFL2={pfl2}', f'-DH20V2_QOQ={int(qoq)}'] + [f'-D{d}' for d in defs]
+        flags = ['-gencode=arch=compute_90a,code=sm_90a', '-O3', '-std=c++17', '--use_fast_math',
+                 f'-DH20V2_QOQ={int(qoq)}']
         if gin_type:
             import nvidia.nccl
             include.append(os.path.join(list(nvidia.nccl.__path__)[0], 'include'))
@@ -124,7 +121,7 @@ class H20V2EP16:
         dist.barrier(group=rail)  # ProcessGroupNCCL creates its communicator lazily
         comm = int(rail._get_backend(torch.device('cuda'))._comm_ptr())
         session = _gin_session()
-        contexts = int(os.environ.get('DG_EP16_GIN_CONTEXTS', '4'))
+        contexts = 4
         row = hidden + hidden // 128 * 4 + topk * 12
         nbytes = 2 * t * row + 2 * t * hidden * 2 + 16  # layout/h20_ep16_gin.cuh (+ epoch, send counter)
         self._gin = (session, session.create(comm, self.node, 2, nbytes, contexts, t))
