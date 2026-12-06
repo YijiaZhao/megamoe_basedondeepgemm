@@ -131,11 +131,18 @@ __host__ __device__ __forceinline__ bool chunked(int n, int W, int chunk_rows) {
 // (the scale bytes padded to 16, so rows stay 16 B aligned: H / kSfVec need not be a multiple of 16, e.g. H 3840)
 __host__ __device__ __forceinline__ int sf_rx(int H) { return (H / kSfVec + 15) / 16 * 16; }
 __host__ __device__ __forceinline__ int pool_rx(int H) { return H / kXB + sf_rx(H) + 16; }
+// a combine (FC2 partial) row: H bf16, or (Args::comb_q8) H int8 then one fp32 scale per kRowsPerItem columns (one FC2
+// item's columns: the item quantizes its own block), padded to 16 B. int8 halves the bytes that go back over PCIe /
+// the NIC: from ~128 tokens per rank the all-to-all, not the weight stream, sets the layer's time (README shape EP8:
+// 2.06 us per token per rank at 192-256 = 34 GB/s, the every-GPU-to-7-peers P2P bandwidth)
+__host__ __device__ __forceinline__ int comb_rx(int H, bool q8) {
+    return q8 ? H + (H / kRowsPerItem * 4 + 15) / 16 * 16 : H * 2;
+}
 
 struct Peers {
     uint8_t *pool[kMaxWorld];       // [EL][W][TCAP] pool rows                    (dest-owned)
     int *recv_flag[kMaxWorld];      // [W] epoch
-    __nv_bfloat16 *comb[kMaxWorld]; // [TCAP][TOPK][H]                    (src-owned)
+    uint8_t *comb[kMaxWorld];       // [TCAP][TOPK] combine rows (comb_rx)  (src-owned)
     int *comb_flag[kMaxWorld];      // [W] epoch
     int *route[kMaxWorld];          // [2][W][EL]: tokens each source rank sends to each expert, by epoch parity (dest-owned)
     int *route_flag[kMaxWorld];     // [W] epoch
@@ -152,8 +159,8 @@ struct Gin {
     int *s_route;           // [2][W][EL] this rank's token counts for each GIN peer's experts, by epoch parity
     uint8_t *s_row;         // [W][TCAP*TOPK] pool rows of the copies to each GIN peer, packed (its local expert, slot)
     const uint8_t *r_row;   // [W][TCAP*TOPK] pool rows from each GIN source, packed the same way
-    __nv_bfloat16 *s_comb;  // [W][TCAP*TOPK][H] partials for each GIN source, packed (local expert, slot)
-    __nv_bfloat16 *r_comb;  // [W][TCAP*TOPK][H] partials from each GIN expert rank, packed the same way
+    uint8_t *s_comb;  // [W][TCAP*TOPK] combine rows: partials for each GIN source, packed (local expert, slot)
+    uint8_t *r_comb;  // [W][TCAP*TOPK] combine rows: partials from each GIN expert rank, packed the same way
     int *cidx;              // [TCAP][TOPK] packed index at the GIN expert rank of copy (t, k)
 };
 
@@ -177,6 +184,7 @@ struct Args {
     int chunk_rows;           // n W rows from which a GIN pair's rows go in chunks (chunked(); INT_MAX: never)
     float swiglu_limit;
     bool xring;               // token rows 16 B aligned: items of >= 32 tokens stage them in shared memory
+    bool comb_q8;             // combine rows int8 + fp32 scale per 128 columns (comb_rx) instead of bf16
 };
 
 __device__ __forceinline__ uint64_t gtime() {
@@ -1271,24 +1279,57 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                     s_tw[threadIdx.x] = w, s_tp[threadIdx.x] = p;
                 }
                 __syncthreads();
-                constexpr int kVec = kRowsPerItem / 8;
+                const int CB = comb_rx(H, a.comb_q8);
+                // 16 B per thread: 8 bf16 columns, or 16 int8 columns (8 threads per token row, aligned groups of 8
+                // lanes: they reduce the block's amax among themselves)
+                const int kVec = a.comb_q8 ? kRowsPerItem / 16 : kRowsPerItem / 8;
                 for (int u = threadIdx.x; u < ntok * kVec; u += blockDim.x) {
                     const int tk = u / kVec, q = u % kVec;
                     int w, i;
                     token_src(m, el, tile * kT + tk, W, w, i);
                     const int meta = meta_of(el, w, i);
                     const int st = meta / 8, sk = meta % 8;
+                    uint8_t *row = is_gin(a, w) ? a.gin.s_comb + (size_t(w) * TCAP * TOPK + s_tp[tk]) * CB
+                                                : a.peers.comb[w] + (size_t(st) * TOPK + sk) * CB;
                     uint32_t pk[4];
+                    if (!a.comb_q8) {
 #pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        const __nv_bfloat162 b2 =
-                            __floats2bfloat162_rn(s_tile[tk][q * 8 + 2 * p], s_tile[tk][q * 8 + 2 * p + 1]);
-                        pk[p] = *reinterpret_cast<const uint32_t *>(&b2);
+                        for (int p = 0; p < 4; ++p) {
+                            const __nv_bfloat162 b2 =
+                                __floats2bfloat162_rn(s_tile[tk][q * 8 + 2 * p], s_tile[tk][q * 8 + 2 * p + 1]);
+                            pk[p] = *reinterpret_cast<const uint32_t *>(&b2);
+                        }
+                        *reinterpret_cast<uint4 *>(row + (rb * kRowsPerItem + q * 8) * 2) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+                    } else {
+                        float v[16];
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) {
+                            const float4 f = reinterpret_cast<const float4 *>(&s_tile[tk][q * 16])[p];
+                            v[4 * p] = f.x, v[4 * p + 1] = f.y, v[4 * p + 2] = f.z, v[4 * p + 3] = f.w;
+                        }
+                        float amax = 0.f;
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(v[j]));
+                        // the warp's lanes in this pass, by construction (not __activemask: token_src / meta_of may
+                        // leave the lanes diverged here); whole groups of 8, as ntok * 8 and blockDim.x divide by 8
+                        const int nl = ntok * kVec - (u - lane);
+                        const unsigned grp = nl >= 32 ? 0xffffffffu : (1u << nl) - 1u;
+#pragma unroll
+                        for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(grp, amax, o));
+                        const float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) {
+                            uint32_t word = 0;
+#pragma unroll
+                            for (int b = 0; b < 4; ++b) {
+                                const int iv = max(-127, min(127, __float2int_rn(v[4 * p + b] * inv)));
+                                word |= (uint32_t(iv) & 0xffu) << (8 * b);
+                            }
+                            pk[p] = word;
+                        }
+                        *reinterpret_cast<uint4 *>(row + rb * kRowsPerItem + q * 16) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+                        if (q == 0) reinterpret_cast<float *>(row + H)[rb] = __fdiv_rn(amax, 127.f);
                     }
-                    __nv_bfloat16 *dst = (is_gin(a, w) ? a.gin.s_comb + (size_t(w) * TCAP * TOPK + s_tp[tk]) * H
-                                                       : a.peers.comb[w] + (size_t(st) * TOPK + sk) * H) +
-                                         rb * kRowsPerItem + q * 8;
-                    *reinterpret_cast<uint4 *>(dst) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
                 }
                 __threadfence_system();
                 __syncthreads();
@@ -1302,8 +1343,8 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                         int n = 1;
                         while (threadIdx.x + n < ntok && s_tw[threadIdx.x + n] == w) ++n;
                         const size_t row0 = size_t(w) * TCAP * TOPK + s_tp[threadIdx.x];  // [W][TCAP*TOPK] rows
-                        gin_put(a, w, a.gin.off_rcomb + (size_t(a.rank) * TCAP * TOPK + s_tp[threadIdx.x]) * H * 2,
-                                a.gin.st_comb + row0 * H * 2, size_t(n) * H * 2, kSigComb + a.rank, n);
+                        gin_put(a, w, a.gin.off_rcomb + (size_t(a.rank) * TCAP * TOPK + s_tp[threadIdx.x]) * CB,
+                                a.gin.st_comb + row0 * CB, size_t(n) * CB, kSigComb + a.rank, n);
                     }
                 }
 #endif
@@ -1337,7 +1378,8 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
     __syncthreads();
     st_[4] = gtime();
     if (s_ok) {
-        const __nv_bfloat16 *comb = a.peers.comb[a.rank];
+        const uint8_t *comb = a.peers.comb[a.rank];
+        const int CB = comb_rx(H, a.comb_q8);
         const int nvec = a.T * H / 8;
         for (int v = blockIdx.x * blockDim.x + threadIdx.x; v < nvec; v += gridDim.x * blockDim.x) {
             const int t = v / (H / 8), h8 = (v % (H / 8)) * 8;
@@ -1346,15 +1388,23 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                 if (a.topk_ids[t * TOPK + k] < 0) continue;  // padding: never dispatched
                 const float wk = a.topk_w[t * TOPK + k];
                 const int d = a.topk_ids[t * TOPK + k] / EL;  // a GIN expert rank's partial: at its packed index
-                const __nv_bfloat16 *src = is_gin(a, d) ? a.gin.r_comb + (size_t(d) * TCAP * TOPK + a.gin.cidx[t * TOPK + k]) * H
-                                                        : comb + (size_t(t) * TOPK + k) * H;
-                const uint4 u = *reinterpret_cast<const uint4 *>(src + h8);
-                const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&u);
+                const uint8_t *src = is_gin(a, d) ? a.gin.r_comb + (size_t(d) * TCAP * TOPK + a.gin.cidx[t * TOPK + k]) * CB
+                                                  : comb + (size_t(t) * TOPK + k) * CB;
+                if (!a.comb_q8) {
+                    const uint4 u = *reinterpret_cast<const uint4 *>(src + h8 * 2);
+                    const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&u);
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const float2 f = __bfloat1622float2(b2[r]);
-                    s[2 * r] += wk * f.x;
-                    s[2 * r + 1] += wk * f.y;
+                    for (int r = 0; r < 4; ++r) {
+                        const float2 f = __bfloat1622float2(b2[r]);
+                        s[2 * r] += wk * f.x;
+                        s[2 * r + 1] += wk * f.y;
+                    }
+                } else {
+                    const uint2 u = *reinterpret_cast<const uint2 *>(src + h8);
+                    const float ws = wk * reinterpret_cast<const float *>(src + H)[h8 / kRowsPerItem];
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        s[r] += ws * float(int8_t(((r < 4 ? u.x : u.y) >> (8 * (r % 4))) & 0xffu));
                 }
             }
             uint32_t pk[4];
@@ -1612,6 +1662,7 @@ __global__ void probe_read_gin_signals(const void *comm, int signal_base, int wo
 // ------------------------------------------------------------------------------------------------ host
 struct State {
     int rank = 0, world = 0, EL = 0, TCAP = 0, H = 0, I = 0, TOPK = 0;
+    bool comb_q8 = false;
     void *local_alloc = nullptr;  // every peer-visible buffer: one cudaMalloc (P2P) or the NCCL window
     size_t off_pool, off_rflag, off_comb, off_cflag, off_route, off_rtflag;
     size_t st_route, st_row, st_comb, off_rcomb, st_cidx, off_rrow, off_psig, total;  // GIN staging / receive, probe
@@ -1648,17 +1699,17 @@ static int grid_for(int sms) {
 static size_t align_up(size_t v) { return (v + 255) & ~size_t(255); }
 
 // the buffer's layout (the same on every rank); with `window`, the GIN staging regions follow
-static void layout(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool window) {
+static void layout(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool comb_q8, bool window) {
     TORCH_CHECK(world <= kMaxWorld && EL <= kMaxEl && TOPK <= 8, "world / experts / top-k out of range");
     // K256 steps of the GEMM loop (and the W4A4 activation vector loads): H and I multiples of 256
     TORCH_CHECK(H % kRowsPerItem == 0 && I % kRowsPerItem == 0 && H % 256 == 0 && I % 256 == 0,
                 "unsupported hidden / intermediate size");
-    g.rank = rank, g.world = world, g.EL = EL, g.TCAP = TCAP, g.H = H, g.I = I, g.TOPK = TOPK;
-    const size_t rows = size_t(EL) * world * TCAP;
+    g.rank = rank, g.world = world, g.EL = EL, g.TCAP = TCAP, g.H = H, g.I = I, g.TOPK = TOPK, g.comb_q8 = comb_q8;
+    const size_t rows = size_t(EL) * world * TCAP, cb = size_t(comb_rx(H, comb_q8));
     size_t o = 0;
     g.off_pool = o; o = align_up(o + rows * pool_rx(H));
     g.off_rflag = o; o = align_up(o + size_t(world) * 4);
-    g.off_comb = o; o = align_up(o + size_t(TCAP) * TOPK * H * 2);
+    g.off_comb = o; o = align_up(o + size_t(TCAP) * TOPK * cb);
     g.off_cflag = o; o = align_up(o + size_t(world) * 4);
     g.off_route = o; o = align_up(o + 2 * size_t(world) * EL * 4);  // two halves, by epoch parity
     g.off_rtflag = o; o = align_up(o + size_t(world) * 4);
@@ -1667,8 +1718,8 @@ static void layout(int rank, int world, int EL, int TCAP, int H, int I, int TOPK
                     " tiles: local experts + ranks x max tokens per rank x top-k / 8 exceeds it");
         g.st_route = o; o = align_up(o + 2 * size_t(world) * EL * 4);
         g.st_row = o; o = align_up(o + size_t(world) * TCAP * TOPK * pool_rx(H));
-        g.st_comb = o; o = align_up(o + size_t(world) * TCAP * TOPK * H * 2);
-        g.off_rcomb = o; o = align_up(o + size_t(world) * TCAP * TOPK * H * 2);
+        g.st_comb = o; o = align_up(o + size_t(world) * TCAP * TOPK * cb);
+        g.off_rcomb = o; o = align_up(o + size_t(world) * TCAP * TOPK * cb);
         g.st_cidx = o; o = align_up(o + size_t(TCAP) * TOPK * 4);
         g.off_rrow = o; o = align_up(o + size_t(world) * TCAP * TOPK * pool_rx(H));
         g.off_psig = o; o = align_up(o + size_t(2) * kMaxWorld * kProbeSigStride * 4);
@@ -1692,8 +1743,8 @@ static void setup_local() {
 }
 
 // P2P transport: one cudaMalloc, shared over cudaIpc; returns this rank's handle bytes (open_peers takes everyone's)
-torch::Tensor init(int rank, int world, int EL, int TCAP, int H, int I, int TOPK) {
-    layout(rank, world, EL, TCAP, H, I, TOPK, false);
+torch::Tensor init(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool comb_q8) {
+    layout(rank, world, EL, TCAP, H, I, TOPK, comb_q8, false);
     CHECK_CUDA(cudaMalloc(&g.local_alloc, g.total));
     CHECK_CUDA(cudaMemset(g.local_alloc, 0, g.total));
     setup_local();
@@ -1717,16 +1768,16 @@ void open_peers(std::vector<torch::Tensor> handles) {
 }
 
 // window transport: bytes of the NCCL window to allocate
-int64_t window_bytes(int rank, int world, int EL, int TCAP, int H, int I, int TOPK) {
-    layout(rank, world, EL, TCAP, H, I, TOPK, true);
+int64_t window_bytes(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool comb_q8) {
+    layout(rank, world, EL, TCAP, H, I, TOPK, comb_q8, true);
     return int64_t(g.total);
 }
 
 // window transport: `base` this rank's NCCL window (zeroed), `peers` every rank's load/store pointer to its window
 // (0: reached over GIN, bit set in `mask`), `comm` the device ncclDevComm *, `win` the ncclWindow_t
-void init_window(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, int64_t base,
+void init_window(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool comb_q8, int64_t base,
                  std::vector<int64_t> peers, int64_t mask, int64_t comm, int64_t win, int nctx) {
-    layout(rank, world, EL, TCAP, H, I, TOPK, true);
+    layout(rank, world, EL, TCAP, H, I, TOPK, comb_q8, true);
     TORCH_CHECK(int(peers.size()) == world, "one peer pointer per rank");
     TORCH_CHECK(mask == 0 || (SM120_FP4_GIN && comm != 0 && nctx > 0), "GIN peers need the GIN build and a device "
                 "communicator with GIN contexts");
@@ -1774,7 +1825,7 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
         uint8_t *b = static_cast<uint8_t *>(g.peer_base[w]);
         a.peers.pool[w] = b + g.off_pool;
         a.peers.recv_flag[w] = reinterpret_cast<int *>(b + g.off_rflag);
-        a.peers.comb[w] = reinterpret_cast<__nv_bfloat16 *>(b + g.off_comb);
+        a.peers.comb[w] = b + g.off_comb;
         a.peers.comb_flag[w] = reinterpret_cast<int *>(b + g.off_cflag);
         a.peers.route[w] = reinterpret_cast<int *>(b + g.off_route);
         a.peers.route_flag[w] = reinterpret_cast<int *>(b + g.off_rtflag);
@@ -1783,8 +1834,7 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
         uint8_t *b = static_cast<uint8_t *>(g.local_alloc);
         a.gin = Gin{g.gin_comm, g.gin_win, g.gin_mask, g.gin_nctx, g.off_pool, g.off_route, g.off_rcomb, g.st_route,
                     g.st_row, g.st_comb, g.off_rrow, reinterpret_cast<int *>(b + g.st_route), b + g.st_row,
-                    b + g.off_rrow, reinterpret_cast<__nv_bfloat16 *>(b + g.st_comb),
-                    reinterpret_cast<__nv_bfloat16 *>(b + g.off_rcomb), reinterpret_cast<int *>(b + g.st_cidx)};
+                    b + g.off_rrow, b + g.st_comb, b + g.off_rcomb, reinterpret_cast<int *>(b + g.st_cidx)};
         // a buffer of at most 256 tokens per rank posts on and polls the session's first 2 contexts only. A signal is
         // the sum over the contexts, so 2 are half the loads per poll: W4A8 1-3 % faster at 2-64 tokens per rank, W4A4
         // 0.5-5 % at 2-256 (HLJ EP8 / 16 / 32); larger buffers keep them all. Every rank has the same TCAP, so both
@@ -1797,6 +1847,7 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
     a.chunk_rows = kDispChunks > 1 ? int((kChunkBytesW + pool_rx(g.H) - 1) / pool_rx(g.H)) : INT_MAX;
     a.swiglu_limit = float(swiglu_limit);
     a.xring = pool_rx(g.H) % 16 == 0;
+    a.comb_q8 = g.comb_q8;
     // tokens per item: 0 = from the expected tokens per local expert e (this rank's T, uniform routing)
     int nt = int(tile_tokens) / kTile;
     if (tile_tokens <= 0) {

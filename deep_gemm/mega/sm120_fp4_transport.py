@@ -411,11 +411,14 @@ def _accumulate_targets(
     return out
 
 
-def probe_traffic(*, world: int, rows: int, top_k: int, hidden: int, token_row_bytes: int) -> dict[str, int]:
+def probe_traffic(*, world: int, rows: int, top_k: int, hidden: int, token_row_bytes: int,
+                  partial_row_bytes: int = 0) -> dict[str, int]:
     """Probe traffic of this kernel: per destination one full-capacity call under uniform routing (a token row out,
-    a bf16 partial row back per route); GIN puts of 64 KiB (the kernel puts one token row or one tile's partials)."""
+    a partial row back per route: bf16, 2 * hidden, unless given); GIN puts of 64 KiB (the kernel puts one token row
+    or one tile's partials)."""
     return {
-        "bytes_per_dest": scaled_bytes_per_dest(world=world, codec_row_bytes=2 * hidden, rows=rows, top_k=top_k,
+        "bytes_per_dest": scaled_bytes_per_dest(world=world, codec_row_bytes=partial_row_bytes or 2 * hidden,
+                                                rows=rows, top_k=top_k,
                                                 record_bytes=token_row_bytes),
         "gin_chunk_bytes": gin_chunk_bytes(record_bytes=token_row_bytes, chunk_min_records=1),
     }

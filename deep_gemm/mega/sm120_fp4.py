@@ -196,9 +196,14 @@ class Sm120Fp4MegaMoeBuffer:
     Collective; build it before CUDA graph capture."""
 
     def __init__(self, group: dist.ProcessGroup, fmt: str, num_experts: int, num_max_tokens_per_rank: int,
-                 num_topk: int, hidden: int, intermediate_hidden: int, transport: str = 'p2p'):
+                 num_topk: int, hidden: int, intermediate_hidden: int, transport: str = 'p2p',
+                 comb_dtype: str = 'bf16'):
         assert fmt in FORMATS, fmt
         assert transport in TRANSPORTS or isinstance(transport, (tuple, list)), transport
+        # 'bf16': the FC2 partials go back as bf16. 'int8': int8 with an fp32 scale per 128 columns, 0.52x the bytes
+        # back (README shape: 3856 vs 7680 B per copy); lossy (~0.4 % relative per partial), opt-in
+        assert comb_dtype in ('bf16', 'int8'), comb_dtype
+        self.comb_dtype = comb_dtype
         self.group, self.fmt = group, fmt
         self.rank, self.world = group.rank(), group.size()
         assert num_experts % self.world == 0
@@ -211,7 +216,7 @@ class Sm120Fp4MegaMoeBuffer:
         self.transport = 'p2p' if self.world == 1 else (tuple(transport) if isinstance(transport, list) else transport)
         self.transport_table, self.transport_report, self.gin_mask = None, None, 0
         key = (self.rank, self.world, self.num_local_experts, num_max_tokens_per_rank, hidden, intermediate_hidden,
-               num_topk)
+               num_topk, comb_dtype == 'int8')
         if fmt not in _KEY:
             if self.transport == 'p2p':
                 ext = _ext(fmt, world=self.world)
@@ -252,7 +257,8 @@ class Sm120Fp4MegaMoeBuffer:
                     probe_ext, group=group, rank=rank, world=world, comm=dev_comm, win=win, base=base, peers=peers,
                     lsa_reachable=[p != 0 for p in peers], gin_available=gin_ok,
                     traffic=T.probe_traffic(world=world, rows=self.num_max_tokens_per_rank, top_k=self.num_topk,
-                                            hidden=self.hidden, token_row_bytes=token_row),
+                                            hidden=self.hidden, token_row_bytes=token_row,
+                                            partial_row_bytes=self._partial_row_bytes()),
                     report_path=os.environ.get('DG_SM120_TRANSPORT_REPORT'))
                 if os.environ.get('DG_SM120_TRANSPORT_RECORD') == '1' and rank == 0:
                     T.record_tuned(self._deployment_key(T, pair_ok, gin_ok), table, report)
@@ -284,11 +290,16 @@ class Sm120Fp4MegaMoeBuffer:
         dist.barrier(group=group)
         return ext
 
+    def _partial_row_bytes(self) -> int:  # the kernel's comb_rx
+        h = self.hidden
+        return h + (h // 128 * 4 + 15) // 16 * 16 if self.comb_dtype == 'int8' else 2 * h
+
     def _deployment_key(self, T, pair_ok, gin_ok):
         hosts = [None] * self.world
         dist.all_gather_object(hosts, socket.gethostname(), group=self.group)
         return {'fmt': self.fmt, 'world': self.world, 'hidden': self.hidden, 'intermediate': self.intermediate_hidden,
                 'experts': self.num_experts, 'topk': self.num_topk, 'max_tokens': self.num_max_tokens_per_rank,
+                'comb_dtype': self.comb_dtype,
                 'topology': T.topology_digest(pair_ok, gin_ok, hosts)}
 
     def destroy(self) -> None:
