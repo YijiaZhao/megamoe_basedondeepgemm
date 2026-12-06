@@ -1,78 +1,84 @@
-# H20 MegaMoE results — 2026-12-04
+# H20 MegaMoE results — 2026-12-06
 
-[Back to README](../README.md). Latest measured EP8 results for the four shapes below.
+[Back to README](../README.md).
 
-H20 EP8, 1830 MHz; all timings in microseconds (lower is better). **T = tokens per rank; global M = 8T.**
-One operator per CUDA graph, cold L2, 30 samples, maximum of per-rank medians, balanced synthetic routing.
-QoQ uses INT8 input; MXFP4 uses FP8 input. GCMoE W4A8 uses FP4 weights and FP8 activations.
-Frontend and shared experts are excluded. All 72 QoQ/MXFP4 points passed two correctness seeds;
-all 36 GCMoE timings were newly collected, without a new independent correctness verdict.
-Every measurement passed pre/post GPU-idle checks. These are automatic tile-selection results.
+H20 at 1830 MHz, balanced routing, one operator per CUDA graph, cold L2. Latency in µs is the maximum of the per-rank medians over 30 samples. T is tokens per rank and global tokens equal EP × T. EP8 uses one host and EP16 uses two hosts.
 
-EP16 was not remeasured for this revision. Its columns are reserved in the same four tables; “—” means unmeasured.
-The earlier customer eight-layer/BF16-input protocol is different and must not be directly compared with this sweep.
+QoQ uses INT8 activations. MXFP4 and GCMoE W4A8 use FP8 activations. MegaMoE entries give the lowest recorded latency among compatible tile and weight-layout configurations passing two correctness seeds. The integrated default dispatcher passed configuration and weight-packing checks, with a full end-to-end GPU regression pending. GCMoE timings cover EP8.
 
-#### H4096 / I1536 / E640 / top-8 (customer shape)
+#### Customer · H4096 / I1536 / E640 / top-8
 
-| Tokens/rank T | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE W4A8 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 60.2 | 72.1 | 92.0 | — | — | — |
-| 2 | 89.5 | 94.7 | 110.7 | — | — | — |
-| 4 | 130.0 | 158.0 | 185.5 | — | — | — |
-| 8 | 224.5 | 268.4 | 293.3 | — | — | — |
-| 16 | 274.4 | 328.5 | 354.7 | — | — | — |
-| 32 | 277.9 | 332.6 | 353.8 | — | — | — |
-| 64 | 289.1 | 342.9 | 358.7 | — | — | — |
-| 128 | 490.4 | 632.3 | 413.0 | — | — | — |
-| 256 | 684.2 | 778.0 | 620.2 | — | — | — |
+| Tokens per rank | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 60.2 | 69.7 | 92.0 | 95.6 | 107.9 |
+| 2 | 86.2 | 94.3 | 110.7 | 121.4 | 134.5 |
+| 4 | 130.0 | 147.9 | 185.5 | 168.3 | 191.6 |
+| 8 | 217.2 | 262.1 | 293.3 | 198.0 | 230.6 |
+| 16 | 264.3 | 319.2 | 354.7 | 213.9 | 246.4 |
+| 32 | 268.8 | 322.9 | 353.8 | 242.0 | 275.8 |
+| 40 | 270.8 | 324.0 | 356.2 | 256.3 | 314.4 |
+| 64 | 278.6 | 330.1 | 358.7 | 332.7 | 356.0 |
+| 96 | 358.7 | 400.9 | 398.1 | 490.9 | 482.3 |
+| 112 | 363.3 | 406.0 | 401.0 | 521.1 | 518.5 |
+| 128 | 366.9 | 410.1 | 413.0 | 552.4 | 542.6 |
+| 160 | 375.3 | 417.8 | 449.8 | 613.2 | 606.6 |
+| 192 | 608.4 | 574.2 | 503.9 | 835.3 | 895.0 |
+| 224 | 615.0 | 581.0 | 511.8 | 898.1 | 954.0 |
+| 256 | 624.2 | 591.9 | 620.2 | 1040.5 | 1023.7 |
 
-#### GLM-5.3-Flash — H4096 / I2048 / E256 / top-8
+#### GLM-5.3-Flash · H4096 / I2048 / E256 / top-8
 
-| Tokens/rank T | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE W4A8 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 67.5 | 81.9 | 95.1 | — | — | — |
-| 2 | 99.9 | 119.4 | 137.5 | — | — | — |
-| 4 | 163.5 | 189.9 | 212.9 | — | — | — |
-| 8 | 165.7 | 192.0 | 214.1 | — | — | — |
-| 16 | 169.6 | 196.1 | 218.8 | — | — | — |
-| 32 | 175.5 | 202.0 | 220.9 | — | — | — |
-| 64 | 217.6 | 241.2 | 257.4 | — | — | — |
-| 128 | 363.3 | 342.7 | 371.8 | — | — | — |
-| 256 | 672.8 | 634.1 | 652.2 | — | — | — |
+| Tokens per rank | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 65.2 | 81.7 | 95.1 | 103.3 | 119.0 |
+| 2 | 97.8 | 119.4 | 137.5 | 106.6 | 121.4 |
+| 4 | 156.4 | 189.8 | 212.9 | 108.7 | 123.9 |
+| 8 | 158.7 | 191.9 | 214.1 | 120.1 | 135.2 |
+| 16 | 162.1 | 195.5 | 218.8 | 158.4 | 167.2 |
+| 32 | 168.4 | 202.0 | 220.9 | 215.2 | 211.4 |
+| 40 | 271.8 | 344.3 | 245.2 | 279.6 | 278.3 |
+| 64 | 217.6 | 241.0 | 257.4 | 320.6 | 321.2 |
+| 96 | 340.8 | 330.5 | 312.3 | 440.5 | 441.6 |
+| 112 | 379.7 | 433.7 | 364.9 | 533.2 | 536.4 |
+| 128 | 353.2 | 342.7 | 371.8 | 563.6 | 565.2 |
+| 192 | 636.9 | 614.4 | 500.5 | 811.1 | 813.7 |
+| 224 | 643.9 | 623.2 | 623.5 | 938.0 | 943.1 |
+| 256 | 654.4 | 633.3 | 652.2 | 1066.8 | 1071.9 |
 
-#### DeepSeek-V4.1-Flash — H5120 / I2304 / E384 / top-6
+#### DeepSeek-V4.1-Flash · H5120 / I2304 / E384 / top-6
 
-| Tokens/rank T | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE W4A8 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 83.6 | 93.7 | 108.9 | — | — | — |
-| 2 | 124.7 | 150.2 | 165.2 | — | — | — |
-| 4 | 211.3 | 253.5 | 281.0 | — | — | — |
-| 8 | 300.2 | 357.1 | 392.6 | — | — | — |
-| 16 | 303.7 | 360.4 | 396.0 | — | — | — |
-| 32 | 310.7 | 366.9 | 387.3 | — | — | — |
-| 64 | 530.3 | 683.7 | 438.4 | — | — | — |
-| 128 | 724.1 | 831.5 | 550.1 | — | — | — |
-| 256 | 1265.9 | 1167.2 | 893.7 | — | — | — |
+| Tokens per rank | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 78.0 | 93.6 | 108.9 | 108.0 | 124.9 |
+| 2 | 123.1 | 148.9 | 165.2 | 146.9 | 160.7 |
+| 4 | 206.7 | 252.6 | 281.0 | 171.4 | 200.6 |
+| 8 | 290.5 | 357.1 | 392.6 | 181.8 | 211.1 |
+| 16 | 293.2 | 359.9 | 396.0 | 199.9 | 229.5 |
+| 32 | 299.1 | 366.8 | 387.3 | 263.9 | 292.7 |
+| 40 | 302.3 | 372.4 | 389.1 | 279.6 | 310.5 |
+| 64 | 389.2 | 439.4 | 438.4 | 408.3 | 401.0 |
+| 96 | 540.1 | 696.3 | 441.9 | 482.4 | 474.8 |
+| 112 | 773.3 | 1001.8 | 544.9 | 713.6 | 694.9 |
+| 128 | 721.1 | 830.7 | 550.1 | 747.7 | 728.9 |
+| 192 | 744.0 | 847.8 | 570.2 | 882.8 | 868.0 |
+| 224 | 1062.0 | 1228.4 | 763.3 | 1156.5 | 1131.6 |
+| 256 | 1238.7 | 1166.5 | 893.7 | 1223.9 | 1199.6 |
 
-#### DeepSeek-V4-Flash — H4096 / I2048 / E256 / top-6
+#### DeepSeek-V4-Flash · H4096 / I2048 / E256 / top-6
 
-| Tokens/rank T | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 | EP16 GCMoE W4A8 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 66.7 | 80.4 | 93.1 | — | — | — |
-| 2 | 99.1 | 118.7 | 136.4 | — | — | — |
-| 4 | 162.4 | 189.2 | 213.2 | — | — | — |
-| 8 | 164.8 | 191.6 | 215.9 | — | — | — |
-| 16 | 168.5 | 194.6 | 215.7 | — | — | — |
-| 32 | 174.8 | 201.8 | 220.5 | — | — | — |
-| 64 | 278.5 | 350.9 | 249.0 | — | — | — |
-| 128 | 386.8 | 436.2 | 332.4 | — | — | — |
-| 256 | 668.5 | 629.6 | 645.3 | — | — | — |
-
-The implementation uses token-capacity-sized counters and 8/16/32-token compute tiles.
-Small inputs retain compact n8 workspaces; explicit wider-tile overrides use preallocated padded storage.
-Capacity remains bounded by available memory and index representation. EP16 changes are not runtime-validated by this EP8 sweep.
-
-Measured kernel SHA256 (before configuration-interface cleanup): `6b23bfe388479b15b94679788b2edeb3faaa560eeade3b07a6048c33b388fdb8`.
-[Raw final-version and GCMoE results](results/h20_ep8_final_20261204.json).
-
-H20 production tuning is fixed in the implementation. No H20 tuning environment variables are required; token tile size is selected automatically.
+| Tokens per rank | EP8 QoQ | EP8 MXFP4 | EP8 GCMoE W4A8 | EP16 QoQ | EP16 MXFP4 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 63.9 | 80.4 | 93.1 | 97.2 | 111.0 |
+| 2 | 96.5 | 118.0 | 136.4 | 99.9 | 112.7 |
+| 4 | 156.0 | 188.7 | 213.2 | 102.4 | 115.4 |
+| 8 | 157.9 | 191.6 | 215.9 | 114.1 | 126.0 |
+| 16 | 161.3 | 194.6 | 215.7 | 147.2 | 148.7 |
+| 32 | 168.0 | 201.6 | 220.5 | 201.4 | 210.8 |
+| 40 | 205.7 | 238.6 | 247.3 | 233.9 | 251.9 |
+| 64 | 278.5 | 350.9 | 249.0 | 286.8 | 284.0 |
+| 96 | 373.1 | 424.4 | 309.9 | 387.7 | 388.4 |
+| 112 | 378.1 | 430.3 | 325.6 | 459.4 | 462.3 |
+| 128 | 381.9 | 435.0 | 332.4 | 491.2 | 490.4 |
+| 192 | 635.2 | 611.9 | 499.4 | 701.2 | 700.7 |
+| 224 | 640.7 | 618.8 | 619.1 | 806.2 | 807.3 |
+| 256 | 650.3 | 628.2 | 645.3 | 913.4 | 915.2 |

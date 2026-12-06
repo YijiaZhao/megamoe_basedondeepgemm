@@ -445,12 +445,7 @@ def main():
                          list(STAMP_SLOTS), flush, align, rank, world)
         elif args.stamps and args.impl == "v2":
             # v2 kernel stamps (thread 0 of every CTA, globaltimer ns; see sm90_fp4_mega_moe_h20_v2.cu)
-            # Match the selected specialization; T is doubled for the two-node kernel.
-            local_el = args.experts // world
-            expected_per_expert = t * (2 if args.mode == "ep16" else 1) * topk / local_el
-            tile = args.tile_tokens or (32 if expected_per_expert >= 32 else 16 if expected_per_expert >= 16 else 8)
-            grids = v2_buffer.ext.grid_sizes()
-            grid = grids[{8: 0, 16: 1, 32: 2}[tile]]
+            grid = v2_buffer.ext.last_grid()
             st = torch.zeros(grid * 16, dtype=torch.int64, device="cuda")
             meds = []
             for _ in range(10):
@@ -493,6 +488,8 @@ def main():
                          [k for k in STAMP_SLOTS if k < 48], flush, align, rank, world, probe=args.stage_probe)
 
     dist.barrier()
+    if args.mode == "ep16" and args.impl == "v2":
+        ep.destroy()
     dist.destroy_process_group()
     sys.exit(0 if ok else 1)
 

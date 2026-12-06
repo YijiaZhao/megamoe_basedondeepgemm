@@ -38,6 +38,103 @@ def _ext(gin_type: int = 0, qoq: bool = False):
     return _EXT[key]
 
 
+# H, I, global experts, top-k, EP, format -> measured tile width and weight layout by tokens/rank.
+_MEASURED = {
+    (4096, 1536, 640, 8, 8, 'mxfp4'): {
+        **dict.fromkeys((2,), (8, False)),
+        **dict.fromkeys((1, 4, 8, 16, 32, 40, 64), (8, True)),
+        **dict.fromkeys((96, 112, 128, 160), (16, True)),
+        **dict.fromkeys((192, 224, 256, 288), (32, True)),
+    },
+    (4096, 1536, 640, 8, 8, 'qoq'): {
+        **dict.fromkeys((1, 4), (8, False)),
+        **dict.fromkeys((2, 8, 16, 32, 40, 64), (8, True)),
+        **dict.fromkeys((96, 112, 128, 160), (16, True)),
+        **dict.fromkeys((192, 224, 256, 288), (32, True)),
+    },
+    (4096, 1536, 640, 8, 16, 'mxfp4'): {
+        **dict.fromkeys((1, 2, 4, 8, 16, 32), (8, False)),
+        **dict.fromkeys((40, 64), (16, False)),
+        **dict.fromkeys((192, 224), (16, True)),
+        **dict.fromkeys((112,), (32, False)),
+        **dict.fromkeys((96, 128, 160, 256, 288), (32, True)),
+    },
+    (4096, 1536, 640, 8, 16, 'qoq'): {
+        **dict.fromkeys((1, 4), (8, False)),
+        **dict.fromkeys((2, 8, 16, 32, 40), (8, True)),
+        **dict.fromkeys((64, 192, 224), (16, True)),
+        **dict.fromkeys((96, 112, 128, 160, 256, 288), (32, True)),
+    },
+    (4096, 2048, 256, 6, 8, 'mxfp4'): {
+        **dict.fromkeys((1, 2, 4, 8, 16, 32, 64), (8, False)),
+        **dict.fromkeys((40, 96, 112, 128), (16, False)),
+        **dict.fromkeys((192, 224, 256), (32, False)),
+    },
+    (4096, 2048, 256, 6, 8, 'qoq'): {
+        **dict.fromkeys((64,), (8, False)),
+        **dict.fromkeys((1, 2, 4, 8, 16, 32), (8, True)),
+        **dict.fromkeys((40,), (16, False)),
+        **dict.fromkeys((96, 112, 128), (16, True)),
+        **dict.fromkeys((192, 224, 256), (32, True)),
+    },
+    (4096, 2048, 256, 6, 16, 'mxfp4'): {
+        **dict.fromkeys((1, 2, 4, 8), (8, False)),
+        **dict.fromkeys((16, 32, 40), (16, False)),
+        **dict.fromkeys((64, 96, 112, 128, 192, 224, 256), (32, False)),
+    },
+    (4096, 2048, 256, 6, 16, 'qoq'): {
+        **dict.fromkeys((16,), (8, False)),
+        **dict.fromkeys((1, 2, 4, 8), (8, True)),
+        **dict.fromkeys((32, 40), (16, True)),
+        **dict.fromkeys((64, 96, 112, 128, 192, 224, 256), (32, True)),
+    },
+    (5120, 2304, 384, 6, 8, 'mxfp4'): {
+        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40, 96, 112), (8, False)),
+        **dict.fromkeys((64, 128, 192, 224), (16, False)),
+        **dict.fromkeys((256,), (32, False)),
+    },
+    (5120, 2304, 384, 6, 8, 'qoq'): {
+        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40, 96, 112), (8, True)),
+        **dict.fromkeys((64, 128, 192, 224), (16, True)),
+        **dict.fromkeys((256,), (32, True)),
+    },
+    (5120, 2304, 384, 6, 16, 'mxfp4'): {
+        **dict.fromkeys((1, 2, 4, 8, 16), (8, False)),
+        **dict.fromkeys((32, 40), (16, False)),
+        **dict.fromkeys((64, 96, 112, 128, 192, 224, 256), (32, False)),
+    },
+    (5120, 2304, 384, 6, 16, 'qoq'): {
+        **dict.fromkeys((1,), (8, False)),
+        **dict.fromkeys((2, 4, 8, 16), (8, True)),
+        **dict.fromkeys((32, 40), (16, True)),
+        **dict.fromkeys((64, 96, 112, 128, 192, 224, 256), (32, True)),
+    },
+    (4096, 2048, 256, 8, 8, 'mxfp4'): {
+        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40), (8, False)),
+        **dict.fromkeys((64, 112), (16, False)),
+        **dict.fromkeys((96, 128, 192, 224, 256), (32, False)),
+    },
+    (4096, 2048, 256, 8, 8, 'qoq'): {
+        **dict.fromkeys((40,), (8, False)),
+        **dict.fromkeys((1, 2, 4, 8, 16, 32), (8, True)),
+        **dict.fromkeys((64,), (16, False)),
+        **dict.fromkeys((112,), (16, True)),
+        **dict.fromkeys((96, 128, 192, 224, 256), (32, True)),
+    },
+    (4096, 2048, 256, 8, 16, 'mxfp4'): {
+        **dict.fromkeys((1, 2, 4, 8), (8, False)),
+        **dict.fromkeys((16,), (16, False)),
+        **dict.fromkeys((32, 40, 64, 96, 112, 128, 192, 224, 256), (32, False)),
+    },
+    (4096, 2048, 256, 8, 16, 'qoq'): {
+        **dict.fromkeys((1,), (8, False)),
+        **dict.fromkeys((2, 4, 8), (8, True)),
+        **dict.fromkeys((16,), (16, False)),
+        **dict.fromkeys((32, 40, 64, 96, 112, 128, 192, 224, 256), (32, True)),
+    },
+}
+
+
 class H20V2Buffer:
     """Symmetric P2P buffer: pools for `num_max_tokens_per_rank` tokens from every rank, combine slots, flags.
     Counter storage grows with token capacity; expert-local rows are padded for 32-token work items.
@@ -50,9 +147,13 @@ class H20V2Buffer:
         assert num_experts % world == 0
         assert quant in ('mxfp4', 'qoq')
         self.quant = quant
+        nodes = 2 if gin_type else 1
+        shape = (hidden, intermediate, num_experts * nodes, topk, world * nodes, quant)
+        self.measured = _MEASURED.get(shape, {})
+        self.default_compact = shape == (4096, 1536, 640, 8, 8, 'mxfp4')
         self.ext = _ext(gin_type, quant == 'qoq')
         self.gin_args = []
-        key = (world, num_experts, num_max_tokens_per_rank, topk, hidden, intermediate, quant)
+        key = (world, num_experts, num_max_tokens_per_rank, topk, hidden, intermediate, quant, gin_type)
         assert not _KEY or _KEY['key'] == key, 'one H20V2Buffer configuration per process'
         if not _KEY:
             handle = self.ext.init(rank, world, num_experts // world, num_max_tokens_per_rank, hidden, intermediate, topk)
@@ -63,29 +164,41 @@ class H20V2Buffer:
             _KEY['key'] = key
         self.group = group
 
+    def weight_config(self, tokens, tile_tokens):
+        tile, compact = self.measured.get(tokens, (0, self.default_compact))
+        return int(tile_tokens or tile), compact
 
-_TILES = {}
 
-
-def _v2_tiles(fused: torch.Tensor) -> torch.Tensor:
-    """The fused tiles with each row's four per-K32 LUT indices (bytes 64..67, 0..15) stored x 8: the kernel adds the
-    byte straight to the LUT address. Cached per weight tensor (an offline weight transform)."""
-    key = (fused.data_ptr(), fused.numel())
-    if key not in _TILES:
-        t = fused.clone()
-        rows = t.view(-1, 80)
-        assert int(rows[:, 64:68].max()) < 32
-        rows[:, 64:68] *= 8
-        _TILES[key] = t
-    return _TILES[key]
+def _v2_tiles(fused: torch.Tensor, compact: bool = False, qoq: bool = False) -> torch.Tensor:
+    """Prepare and cache either planar codes/metadata or interleaved MXFP4 LUT offsets."""
+    if qoq and not compact:
+        return fused
+    attr = '_h20_compact_qoq_tiles' if qoq else ('_h20_compact_mx_tiles' if compact else '_h20_mx_tiles')
+    tiles = getattr(fused, attr, None)
+    if tiles is None:
+        rows = fused.view(-1, 256, 80)
+        metadata = rows[:, :, 64:68]
+        if not qoq:
+            assert int(metadata.max()) < 32
+            metadata = metadata * 8
+        if compact:
+            tiles = fused.new_empty((rows.size(0), 256 * 68))
+            tiles[:, :256 * 64].view(-1, 256, 64).copy_(rows[:, :, :64])
+            tiles[:, 256 * 64:].view(-1, 256, 4).copy_(metadata)
+        else:
+            tiles = fused.clone()
+            tiles.view(-1, 256, 80)[:, :, 64:68].copy_(metadata)
+        setattr(fused, attr, tiles)
+    return tiles
 
 
 def mxfp4_mega_moe_h20_v2(y, x, x_sf, topk_ids, topk_w, l1, l2, buffer: H20V2Buffer, activation_clamp=10.0,
                           tile_tokens=0, stamps=None):
     """y[T, H] bf16 = sum_k w[t, k] * FFN_{e(t, k)}(x[t]); l1 / l2 = (fused tiles, tile-major scales, row factors)."""
     assert buffer.quant == 'mxfp4'
-    buffer.ext.run(x, x_sf, topk_ids, topk_w, y, _v2_tiles(l1[0]), l1[2], _v2_tiles(l2[0]), l2[2],
-                   float(activation_clamp), int(tile_tokens), stamps, buffer.gin_args)
+    tile, compact = buffer.weight_config(x.size(0), tile_tokens)
+    buffer.ext.run(x, x_sf, topk_ids, topk_w, y, _v2_tiles(l1[0], compact), l1[2],
+                   _v2_tiles(l2[0], compact), l2[2], float(activation_clamp), tile, stamps, buffer.gin_args)
 
 
 def qoq_mega_moe_h20_v2(y, x, x_sf, topk_ids, topk_w, l1, l2, buffer: H20V2Buffer, activation_clamp=10.0,
@@ -96,8 +209,9 @@ def qoq_mega_moe_h20_v2(y, x, x_sf, topk_ids, topk_w, l1, l2, buffer: H20V2Buffe
     assert buffer.quant == 'qoq'
     if x.dtype == torch.bfloat16 and x_sf is None:
         x_sf = torch.empty(0, dtype=torch.float32, device=x.device)
-    buffer.ext.run(x, x_sf, topk_ids, topk_w, y, l1[0], l1[2], l2[0], l2[2],
-                   float(activation_clamp), int(tile_tokens), stamps, buffer.gin_args)
+    tile, compact = buffer.weight_config(x.size(0), tile_tokens) if x.dtype != torch.bfloat16 else (int(tile_tokens), False)
+    buffer.ext.run(x, x_sf, topk_ids, topk_w, y, _v2_tiles(l1[0], compact, qoq=True), l1[2],
+                   _v2_tiles(l2[0], compact, qoq=True), l2[2], float(activation_clamp), tile, stamps, buffer.gin_args)
 
 
 class H20V2EP16:
@@ -122,7 +236,8 @@ class H20V2EP16:
         comm = int(rail._get_backend(torch.device('cuda'))._comm_ptr())
         session = _gin_session()
         contexts = 4
-        row = hidden + hidden // 128 * 4 + topk * 12
+        # Match the kernel's 16-byte NIC row stride (top-6 needs tail padding).
+        row = (hidden + hidden // 128 * 4 + topk * 12 + 15) & ~15
         nbytes = 2 * t * row + 2 * t * hidden * 2 + 16  # layout/h20_ep16_gin.cuh (+ epoch, send counter)
         self._gin = (session, session.create(comm, self.node, 2, nbytes, contexts, t))
         base, win, dev_comm, ctx, gin_type = (int(v) for v in session.info(self._gin[1]))
@@ -135,5 +250,8 @@ class H20V2EP16:
         dist.barrier(group=world_group)
 
     def destroy(self):
+        if self._gin is None:
+            return
         torch.cuda.synchronize()
         self._gin[0].destroy(self._gin[1])
+        self._gin = None
