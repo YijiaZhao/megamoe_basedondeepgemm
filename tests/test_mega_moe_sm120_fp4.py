@@ -37,6 +37,7 @@ fp4 = _load('sm120_fp4')
 E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
 LIMIT = 10.0
 A1, A2 = 4.0 / 2688, 64.0 / 2688  # NVFP4 FC1 / FC2 input global scales (amax / (6 * 448))
+COMB = os.environ.get('COMB', 'bf16')  # the buffer's comb_dtype: bf16 (default) or int8 FC2 partials
 
 
 def e2m1_rn(v):  # round to the E2M1 grid, nearest even code, saturating at 6
@@ -148,7 +149,7 @@ def verify(fmt, shape, rank, world, group, transport):
     h, i, e, topk = SHAPES[shape]
     el = e // world
     l1, l2, gs = kernel_inputs(fmt, [expert_codes(rank * el + j, h, i, fmt) for j in range(el)])
-    buf = fp4.Sm120Fp4MegaMoeBuffer(group, fmt, e, 128, topk, h, i, transport)
+    buf = fp4.Sm120Fp4MegaMoeBuffer(group, fmt, e, 128, topk, h, i, transport, COMB)
     show_transport(buf)
     worst = 0.0
     for trial, t in enumerate([1, 3, 8, 13, 64, 128] if shape == 'small' else [1, 3, 13, 40, 128]):
@@ -169,7 +170,7 @@ def verify(fmt, shape, rank, world, group, transport):
     w = torch.tensor([worst], device='cuda')
     dist.all_reduce(w, op=dist.ReduceOp.MAX)
     if rank == 0:
-        print(f'{fmt} {shape} EP{world} {transport if isinstance(transport, str) else "explicit"} VERIFY max rel_l2 {w.item():.2e}',
+        print(f'{fmt} {shape} comb {COMB} EP{world} {transport if isinstance(transport, str) else "explicit"} VERIFY max rel_l2 {w.item():.2e}',
               'PASS' if w.item() < 2e-2 else 'FAIL', flush=True)
     buf.destroy()
 
@@ -202,7 +203,7 @@ def bench(fmt, rank, world, group, ms, transport, stamps=False):
     tile = int(os.environ.get('TILE', '0'))
     gs = fp4.nvfp4_global_scales(A1, A2, torch.full((el,), 0.06, device='cuda'),
                                  torch.full((el,), 0.06, device='cuda')) if fmt == 'nvfp4' else None
-    buf = fp4.Sm120Fp4MegaMoeBuffer(group, fmt, e, cap, topk, h, i, transport)
+    buf = fp4.Sm120Fp4MegaMoeBuffer(group, fmt, e, cap, topk, h, i, transport, COMB)
     show_transport(buf)
     run_fn = lambda y, x, ids, w, st=None: fp4.fp4_mega_moe_sm120(y, x, ids, w, l1, l2, buf, gs,
                                                                   activation_clamp=LIMIT, tile_tokens=tile, stamps=st)
@@ -272,7 +273,7 @@ def bench(fmt, rank, world, group, ms, transport, stamps=False):
         allus = [torch.zeros_like(us) for _ in range(world)]
         dist.all_gather(allus, us)
         if rank == 0:
-            print(f'{fmt} readme EP{world} {transport if isinstance(transport, str) else "explicit"} tile {tile or "auto"} M{m} (T/rank {rows}): gpu0 cold '
+            print(f'{fmt} {os.environ.get("BENCH_SHAPE", "readme")} comb {COMB} EP{world} {transport if isinstance(transport, str) else "explicit"} tile {tile or "auto"} M{m} (T/rank {rows}): gpu0 cold '
                   f'{allus[0].item():.1f} us | max-rank {max(a.item() for a in allus):.1f}', flush=True)
         del graph
         torch.cuda.synchronize()
@@ -290,7 +291,7 @@ def stress(fmt, rank, world, group, transport, shape='dsv41_eplb16', n=300, spar
     h, i, e, topk = SHAPES[shape]
     el = e // world
     l1, l2, gs = kernel_inputs(fmt, [expert_codes(rank * el + j, h, i, fmt) for j in range(el)])
-    b = fp4.Sm120Fp4MegaMoeBuffer(group, fmt, e, 128, topk, h, i, transport)
+    b = fp4.Sm120Fp4MegaMoeBuffer(group, fmt, e, 128, topk, h, i, transport, COMB)
     show_transport(b)
     slots.append((b, l1, l2, gs, e, topk, h))
     inputs = []  # (slot, x, ids, wts)
