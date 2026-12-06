@@ -1893,7 +1893,9 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
                     nt = e <= 8.f ? 1
                          : a.H >= 5120 ? (e < 16.f ? 2 : e < 32.f ? 4 : 8)
                                        : e < 32.f ? 2 : a.W <= 16 ? (e < 36.f ? 8 : 4) : e < 80.f ? 2 : 8;
-                else nt = e < 16.f ? 1 : 2;
+                // int8 partials beyond 16 ranks: 32-token items from e 72 (README shape EP32, HLJ: 3-13 % faster than
+                // 16 at 112-256 tokens per rank; bf16 partials there are slower with them, the NIC tail grows)
+                else nt = e < 16.f ? 1 : (a.comb_q8 && a.W > 16 && e >= 72.f) ? 4 : 2;
             }
         }
     }
