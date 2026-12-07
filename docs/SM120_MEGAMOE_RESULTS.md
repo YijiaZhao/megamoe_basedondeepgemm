@@ -9,6 +9,7 @@ W4A4 (MXFP4, NVFP4) and W4A8 (MXFP4 weights x MXFP8 activations) on one kernel:
 | `deep_gemm/mega/sm120_fp4.py` | `Sm120Fp4MegaMoeBuffer`, `fp4_mega_moe_sm120`, `transform_fp4_weights_for_mega_moe_sm120`, `nvfp4_global_scales` |
 | `tests/test_mega_moe_sm120_fp4.py` | correctness (`verify`), timing (`bench`) |
 | [`ENV.md`](../sm120_6000d/ENV.md) | the environment variables it reads (none is needed; none changes the kernel) |
+| [`SM120_MEGAMOE_FP8_COMBINE.md`](SM120_MEGAMOE_FP8_COMBINE.md) | the opt-in lossy FP8 FC2 partials (`comb_dtype='fp8'`): correctness and timing against bf16 |
 
 EP over PCIe P2P (or the NIC, see Transport), one persistent kernel per rank, no cross-rank barrier. The dispatch and the FC1 epilogue quantize
 the activations; FC1 / FC2 run swap-AB `mma.sync`:
