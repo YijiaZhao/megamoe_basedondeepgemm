@@ -132,7 +132,7 @@ __host__ __device__ __forceinline__ bool chunked(int n, int W, int chunk_rows) {
 // (the scale bytes padded to 16, so rows stay 16 B aligned: H / kSfVec need not be a multiple of 16, e.g. H 3840)
 __host__ __device__ __forceinline__ int sf_rx(int H) { return (H / kSfVec + 15) / 16 * 16; }
 __host__ __device__ __forceinline__ int pool_rx(int H) { return H / kXB + sf_rx(H) + 16; }
-// a combine (FC2 partial) row: H bf16, or (Args::comb_q8) H int8 then one fp32 scale per kRowsPerItem columns (one FC2
+// a combine (FC2 partial) row: H bf16, or (Args::comb_q8) H int8 / FP8 E4M3 then one fp32 scale per kRowsPerItem columns (one FC2
 // item's columns: the item quantizes its own block), padded to 16 B. int8 halves the bytes that go back over PCIe /
 // the NIC: from ~128 tokens per rank the all-to-all, not the weight stream, sets the layer's time (README shape EP8:
 // 2.06 us per token per rank at 192-256 = 34 GB/s, the every-GPU-to-7-peers P2P bandwidth)
@@ -185,7 +185,8 @@ struct Args {
     int chunk_rows;           // n W rows from which a GIN pair's rows go in chunks (chunked(); INT_MAX: never)
     float swiglu_limit;
     bool xring;               // token rows 16 B aligned: items of >= 32 tokens stage them in shared memory
-    bool comb_q8;             // combine rows int8 + fp32 scale per 128 columns (comb_rx) instead of bf16
+    int comb_mode;            // combine rows: 0 bf16, 1 int8 / 2 FP8 E4M3 + fp32 scale per 128 columns (comb_rx; lossy)
+    bool comb_q8;             // comb_mode != 0: 8-bit combine rows
 };
 
 __device__ __forceinline__ uint64_t gtime() {
@@ -1317,19 +1318,24 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                         const unsigned grp = nl >= 32 ? 0xffffffffu : (1u << nl) - 1u;
 #pragma unroll
                         for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(grp, amax, o));
-                        const float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+                        // int8: amax -> 127. FP8 E4M3: amax -> 448 (its largest finite value)
+                        const float qmax = a.comb_mode == 2 ? 448.f : 127.f;
+                        const float inv = amax > 0.f ? __fdiv_rn(qmax, amax) : 0.f;
 #pragma unroll
                         for (int p = 0; p < 4; ++p) {
                             uint32_t word = 0;
 #pragma unroll
                             for (int b = 0; b < 4; ++b) {
-                                const int iv = max(-127, min(127, __float2int_rn(v[4 * p + b] * inv)));
-                                word |= (uint32_t(iv) & 0xffu) << (8 * b);
+                                const float x = v[4 * p + b] * inv;
+                                const uint32_t code = a.comb_mode == 2
+                                    ? uint32_t(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3))
+                                    : uint32_t(max(-127, min(127, __float2int_rn(x)))) & 0xffu;
+                                word |= code << (8 * b);
                             }
                             pk[p] = word;
                         }
                         *reinterpret_cast<uint4 *>(row + rb * kRowsPerItem + q * 16) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
-                        if (q == 0) reinterpret_cast<float *>(row + H)[rb] = __fdiv_rn(amax, 127.f);
+                        if (q == 0) reinterpret_cast<float *>(row + H)[rb] = __fdiv_rn(amax, qmax);
                     }
                 }
                 __threadfence_system();
@@ -1403,9 +1409,19 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                 } else {
                     const uint2 u = *reinterpret_cast<const uint2 *>(src + h8);
                     const float ws = wk * reinterpret_cast<const float *>(src + H)[h8 / kRowsPerItem];
+                    if (a.comb_mode == 2) {
 #pragma unroll
-                    for (int r = 0; r < 8; ++r)
-                        s[r] += ws * float(int8_t(((r < 4 ? u.x : u.y) >> (8 * (r % 4))) & 0xffu));
+                        for (int r = 0; r < 8; r += 2) {  // two E4M3 codes -> half2 -> float2
+                            const uint16_t two = uint16_t(((r < 4 ? u.x : u.y) >> (8 * (r % 4))) & 0xffffu);
+                            const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(two, __NV_E4M3)));
+                            s[r] += ws * f.x;
+                            s[r + 1] += ws * f.y;
+                        }
+                    } else {
+#pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                            s[r] += ws * float(int8_t(((r < 4 ? u.x : u.y) >> (8 * (r % 4))) & 0xffu));
+                    }
                 }
             }
             uint32_t pk[4];
@@ -1667,7 +1683,7 @@ __global__ void probe_read_gin_signals(const void *comm, int signal_base, int wo
 // ------------------------------------------------------------------------------------------------ host
 struct State {
     int rank = 0, world = 0, EL = 0, TCAP = 0, H = 0, I = 0, TOPK = 0;
-    bool comb_q8 = false;
+    int comb_mode = 0;
     void *local_alloc = nullptr;  // every peer-visible buffer: one cudaMalloc (P2P) or the NCCL window
     size_t off_pool, off_rflag, off_comb, off_cflag, off_route, off_rtflag;
     size_t st_route, st_row, st_comb, off_rcomb, st_cidx, off_rrow, off_psig, total;  // GIN staging / receive, probe
@@ -1704,13 +1720,13 @@ static int grid_for(int sms) {
 static size_t align_up(size_t v) { return (v + 255) & ~size_t(255); }
 
 // the buffer's layout (the same on every rank); with `window`, the GIN staging regions follow
-static void layout(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool comb_q8, bool window) {
+static void layout(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, int comb_mode, bool window) {
     TORCH_CHECK(world <= kMaxWorld && EL <= kMaxEl && TOPK <= 8, "world / experts / top-k out of range");
     // K256 steps of the GEMM loop (and the W4A4 activation vector loads): H and I multiples of 256
     TORCH_CHECK(H % kRowsPerItem == 0 && I % kRowsPerItem == 0 && H % 256 == 0 && I % 256 == 0,
                 "unsupported hidden / intermediate size");
-    g.rank = rank, g.world = world, g.EL = EL, g.TCAP = TCAP, g.H = H, g.I = I, g.TOPK = TOPK, g.comb_q8 = comb_q8;
-    const size_t rows = size_t(EL) * world * TCAP, cb = size_t(comb_rx(H, comb_q8));
+    g.rank = rank, g.world = world, g.EL = EL, g.TCAP = TCAP, g.H = H, g.I = I, g.TOPK = TOPK, g.comb_mode = comb_mode;
+    const size_t rows = size_t(EL) * world * TCAP, cb = size_t(comb_rx(H, comb_mode != 0));
     size_t o = 0;
     g.off_pool = o; o = align_up(o + rows * pool_rx(H));
     g.off_rflag = o; o = align_up(o + size_t(world) * 4);
@@ -1748,8 +1764,8 @@ static void setup_local() {
 }
 
 // P2P transport: one cudaMalloc, shared over cudaIpc; returns this rank's handle bytes (open_peers takes everyone's)
-torch::Tensor init(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool comb_q8) {
-    layout(rank, world, EL, TCAP, H, I, TOPK, comb_q8, false);
+torch::Tensor init(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, int comb_mode) {
+    layout(rank, world, EL, TCAP, H, I, TOPK, comb_mode, false);
     CHECK_CUDA(cudaMalloc(&g.local_alloc, g.total));
     CHECK_CUDA(cudaMemset(g.local_alloc, 0, g.total));
     setup_local();
@@ -1773,16 +1789,16 @@ void open_peers(std::vector<torch::Tensor> handles) {
 }
 
 // window transport: bytes of the NCCL window to allocate
-int64_t window_bytes(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool comb_q8) {
-    layout(rank, world, EL, TCAP, H, I, TOPK, comb_q8, true);
+int64_t window_bytes(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, int comb_mode) {
+    layout(rank, world, EL, TCAP, H, I, TOPK, comb_mode, true);
     return int64_t(g.total);
 }
 
 // window transport: `base` this rank's NCCL window (zeroed), `peers` every rank's load/store pointer to its window
 // (0: reached over GIN, bit set in `mask`), `comm` the device ncclDevComm *, `win` the ncclWindow_t
-void init_window(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, bool comb_q8, int64_t base,
+void init_window(int rank, int world, int EL, int TCAP, int H, int I, int TOPK, int comb_mode, int64_t base,
                  std::vector<int64_t> peers, int64_t mask, int64_t comm, int64_t win, int nctx) {
-    layout(rank, world, EL, TCAP, H, I, TOPK, comb_q8, true);
+    layout(rank, world, EL, TCAP, H, I, TOPK, comb_mode, true);
     TORCH_CHECK(int(peers.size()) == world, "one peer pointer per rank");
     TORCH_CHECK(mask == 0 || (SM120_FP4_GIN && comm != 0 && nctx > 0), "GIN peers need the GIN build and a device "
                 "communicator with GIN contexts");
@@ -1852,7 +1868,8 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
     a.chunk_rows = kDispChunks > 1 ? int((kChunkBytesW + pool_rx(g.H) - 1) / pool_rx(g.H)) : INT_MAX;
     a.swiglu_limit = float(swiglu_limit);
     a.xring = pool_rx(g.H) % 16 == 0;
-    a.comb_q8 = g.comb_q8;
+    a.comb_mode = g.comb_mode;
+    a.comb_q8 = g.comb_mode != 0;
     // tokens per item: 0 = from the expected tokens per local expert e (this rank's T, uniform routing)
     int nt = int(tile_tokens) / kTile;
     if (tile_tokens <= 0) {
