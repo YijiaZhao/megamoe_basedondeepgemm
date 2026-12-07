@@ -20,7 +20,8 @@
  * rows then up rows, the layout FlashInfer's SM120 CUTLASS MoE uses), so a layer can share them with that backend;
  * the item GEMM reads rows of it and brings the bytes to the MMA layout in registers / shared memory
  * (item_gemm_rm_direct, item_gemm_rm_ring). The scales keep the layout above.
- * Every spin wait times out after kSpinNs and reports through the error word instead of hanging the GPU.
+ * Every spin wait times out after kSpinNs and reports through the error word; the last CTA out then traps (the
+ * process gets a CUDA error) instead of carrying the out-of-step state into the next call.
  *
  * NIC transport (SM120_FP4_GIN=1, NCCL Device API): the buffer is one NCCL symmetric window (the same layout on every
  * rank) and the ranks in Gin::mask (e.g. on another host) are reached with GIN puts through the NIC instead of P2P
@@ -1726,6 +1727,10 @@ exit_kernel:
         __threadfence();
         const int done = atomicAdd(ctr + kCtrExit, 1);
         if (done == int(gridDim.x) - 1) {  // last CTA out: advance the epoch, reset the per-call counters
+            // a timed-out wait: the peers' flags and signals no longer match this rank's epoch and totals, and the
+            // CTAs that left early have not built the expert map (m), so stop instead of starting the next call on
+            // them (every later call would time out per layer, or the tile reset write past the counters)
+            if (*reinterpret_cast<volatile int *>(ctr + kCtrErr) != 0) __trap();
             ctr[kCtrEpoch] = epoch;
 #if SM120_FP4_GIN_DEVICE
             for (int w = 0; w < W; ++w)  // the GIN signal totals of this call (see the waits)
