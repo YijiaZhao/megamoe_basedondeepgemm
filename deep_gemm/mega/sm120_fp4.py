@@ -25,7 +25,7 @@ _IMPLS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_IMPLS, 'sm120_fp4_mega_moe.cu')
 _GIN_SRC = os.path.join(_IMPLS, 'sm120_fp4_mega_moe_gin.cu')  # NIC transport session (host only)
 FORMATS = {'mxfp4': 32, 'nvfp4': 16, 'w4a8': 32}  # format -> values per block scale
-_COMB_MODES = {'bf16': 0, 'int8': 1, 'fp8': 2}  # combine (FC2 partial) row dtype -> the kernel's comb_mode
+_COMB_MODES = {'bf16': 0, 'fp8': 2}  # combine (FC2 partial) row dtype -> the kernel's comb_mode
 # 'p2p': every peer over PCIe P2P (cudaIpc). Otherwise the buffer is one NCCL window and a per-pair transport table
 # (sm120_fp4_transport.py, the rules of FlashInfer's Cake SM120 MegaMoE) says which pairs use P2P stores (LSA) and
 # which NCCL GIN puts through the NIC. Which pairs can use P2P at all is NCCL's peer mapping of the window (e.g. on the
@@ -206,9 +206,9 @@ class Sm120Fp4MegaMoeBuffer:
                  comb_dtype: str = 'bf16'):
         assert fmt in FORMATS, fmt
         assert transport in TRANSPORTS or isinstance(transport, (tuple, list)), transport
-        # 'bf16' (default, the reference precision): the FC2 partials go back as bf16. 'int8' / 'fp8' (E4M3): one byte
+        # 'bf16' (default, the reference precision): the FC2 partials go back as bf16. 'fp8' (E4M3): one byte
         # per value with an fp32 scale per 128 columns, 0.52x the bytes back (README shape: 3856 vs 7680 B per copy).
-        # Both LOSSY, opt-in
+        # LOSSY, opt-in
         assert comb_dtype in _COMB_MODES, comb_dtype
         self.comb_dtype = comb_dtype
         self.group, self.fmt = group, fmt

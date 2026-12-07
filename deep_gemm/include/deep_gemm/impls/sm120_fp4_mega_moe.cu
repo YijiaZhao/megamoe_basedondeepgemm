@@ -133,8 +133,8 @@ __host__ __device__ __forceinline__ bool chunked(int n, int W, int chunk_rows) {
 // (the scale bytes padded to 16, so rows stay 16 B aligned: H / kSfVec need not be a multiple of 16, e.g. H 3840)
 __host__ __device__ __forceinline__ int sf_rx(int H) { return (H / kSfVec + 15) / 16 * 16; }
 __host__ __device__ __forceinline__ int pool_rx(int H) { return H / kXB + sf_rx(H) + 16; }
-// a combine (FC2 partial) row: H bf16, or (kComb != 0) H int8 / FP8 E4M3 then one fp32 scale per kRowsPerItem columns (one FC2
-// item's columns: the item quantizes its own block), padded to 16 B. int8 halves the bytes that go back over PCIe /
+// a combine (FC2 partial) row: H bf16, or (kComb != 0) H FP8 E4M3 then one fp32 scale per kRowsPerItem columns (one FC2
+// item's columns: the item quantizes its own block), padded to 16 B. FP8 halves the bytes that go back over PCIe /
 // the NIC: from ~128 tokens per rank the all-to-all, not the weight stream, sets the layer's time (README shape EP8:
 // 2.06 us per token per rank at 192-256 = 34 GB/s, the every-GPU-to-7-peers P2P bandwidth)
 __host__ __device__ __forceinline__ int comb_rx(int H, bool q8) {
@@ -186,6 +186,9 @@ struct Args {
     int chunk_rows;           // n W rows from which a GIN pair's rows go in chunks (chunked(); INT_MAX: never)
     float swiglu_limit;
     bool xring;               // token rows 16 B aligned: items of >= 32 tokens stage them in shared memory
+    // FP8 partials: combine row bytes, comb_rx(H, true) from the host (computed in the kernel it grew the GIN W4A8
+    // kernels' stack 136 -> 344 B, 8-22 % slower at 1-64 tokens per rank). Last, so the bf16 kernels' layout is main's
+    int comb_row;
 };
 
 __device__ __forceinline__ uint64_t gtime() {
@@ -780,7 +783,7 @@ __device__ __noinline__ int gate_item(const Args &a, const Map &m, int item, int
 // queue last, so the head of the queue goes to the last CTAs.
 __device__ __forceinline__ int first_item(unsigned block, unsigned grid) { return int(grid - 1 - block); }
 
-// kComb: the combine (FC2 partial) rows, 0 bf16 / 1 int8 / 2 FP8 E4M3 (the buffer's comb_dtype); a template parameter,
+// kComb: the combine (FC2 partial) rows, 0 bf16 / 2 FP8 E4M3 (the buffer's comb_dtype); a template parameter,
 // so the bf16 kernels are main's code
 template <int NT, bool kGate, int kComb>  // tokens per item: NT x 8
 // two CTAs per SM (the grid is sized from the occupancy): the register budget is 128, which the unrolled weight loop
@@ -1282,7 +1285,7 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                     s_tw[threadIdx.x] = w, s_tp[threadIdx.x] = p;
                 }
                 __syncthreads();
-                // 16 B per thread: 8 bf16 columns, or 16 int8 columns (8 threads per token row, aligned groups of 8
+                // 16 B per thread: 8 bf16 columns, or 16 FP8 columns (8 threads per token row, aligned groups of 8
                 // lanes: they reduce the block's amax among themselves)
                 constexpr int kVec = kComb != 0 ? kRowsPerItem / 16 : kRowsPerItem / 8;
                 for (int u = threadIdx.x; u < ntok * kVec; u += blockDim.x) {
@@ -1305,7 +1308,7 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                             rb * kRowsPerItem + q * 8;
                         *reinterpret_cast<uint4 *>(dst) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
                     } else {
-                        const int CB = comb_rx(H, true);
+                        const int CB = a.comb_row;
                         uint8_t *row = is_gin(a, w) ? a.gin.s_comb + (size_t(w) * TCAP * TOPK + s_tp[tk]) * CB
                                                     : a.peers.comb[w] + (size_t(st) * TOPK + sk) * CB;
                         float v[16];
@@ -1323,8 +1326,8 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                         const unsigned grp = nl >= 32 ? 0xffffffffu : (1u << nl) - 1u;
 #pragma unroll
                         for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(grp, amax, o));
-                        // int8: amax -> 127. FP8 E4M3: amax -> 448 (its largest finite value)
-                        const float qmax = kComb == 2 ? 448.f : 127.f;
+                        // amax -> 448, the largest finite E4M3 value
+                        constexpr float qmax = 448.f;
                         const float inv = amax > 0.f ? __fdiv_rn(qmax, amax) : 0.f;
 #pragma unroll
                         for (int p = 0; p < 4; ++p) {
@@ -1332,9 +1335,7 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
 #pragma unroll
                             for (int b = 0; b < 4; ++b) {
                                 const float x = v[4 * p + b] * inv;
-                                const uint32_t code = kComb == 2
-                                    ? uint32_t(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3))
-                                    : uint32_t(max(-127, min(127, __float2int_rn(x)))) & 0xffu;
+                                const uint32_t code = uint32_t(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
                                 word |= code << (8 * b);
                             }
                             pk[p] = word;
@@ -1361,7 +1362,7 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                             gin_put(a, w, a.gin.off_rcomb + (size_t(a.rank) * TCAP * TOPK + s_tp[threadIdx.x]) * H * 2,
                                     a.gin.st_comb + row0 * H * 2, size_t(n) * H * 2, kSigComb + a.rank, n);
                         } else {
-                            const size_t cb = size_t(comb_rx(H, true));
+                            const size_t cb = size_t(a.comb_row);
                             gin_put(a, w, a.gin.off_rcomb + (size_t(a.rank) * TCAP * TOPK + s_tp[threadIdx.x]) * cb,
                                     a.gin.st_comb + row0 * cb, size_t(n) * cb, kSigComb + a.rank, n);
                         }
@@ -1420,23 +1421,17 @@ __global__ void __launch_bounds__(kWarps * 32, NT >= 8 ? 1 : 2) sm120_fp4_mega_m
                         s[2 * r + 1] += wk * f.y;
                     }
                 } else {
-                    const int CB = comb_rx(H, true);
+                    const int CB = a.comb_row;
                     const uint8_t *src = is_gin(a, d) ? a.gin.r_comb + (size_t(d) * TCAP * TOPK + a.gin.cidx[t * TOPK + k]) * CB
                                                       : comb + (size_t(t) * TOPK + k) * CB;
                     const uint2 u = *reinterpret_cast<const uint2 *>(src + h8);
                     const float ws = wk * reinterpret_cast<const float *>(src + H)[h8 / kRowsPerItem];
-                    if constexpr (kComb == 2) {
 #pragma unroll
-                        for (int r = 0; r < 8; r += 2) {  // two E4M3 codes -> half2 -> float2
-                            const uint16_t two = uint16_t(((r < 4 ? u.x : u.y) >> (8 * (r % 4))) & 0xffffu);
-                            const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(two, __NV_E4M3)));
-                            s[r] += ws * f.x;
-                            s[r + 1] += ws * f.y;
-                        }
-                    } else {
-#pragma unroll
-                        for (int r = 0; r < 8; ++r)
-                            s[r] += ws * float(int8_t(((r < 4 ? u.x : u.y) >> (8 * (r % 4))) & 0xffu));
+                    for (int r = 0; r < 8; r += 2) {  // two E4M3 codes -> half2 -> float2
+                        const uint16_t two = uint16_t(((r < 4 ? u.x : u.y) >> (8 * (r % 4))) & 0xffffu);
+                        const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(two, __NV_E4M3)));
+                        s[r] += ws * f.x;
+                        s[r + 1] += ws * f.y;
                     }
                 }
             }
@@ -1724,7 +1719,6 @@ template <int NT>
 static int grid_for(int sms) {
     int occ = -1;
     for (auto k : {sm120_fp4_mega_moe_kernel<NT, false, 0>, sm120_fp4_mega_moe_kernel<NT, true, 0>,
-                   sm120_fp4_mega_moe_kernel<NT, false, 1>, sm120_fp4_mega_moe_kernel<NT, true, 1>,
                    sm120_fp4_mega_moe_kernel<NT, false, 2>, sm120_fp4_mega_moe_kernel<NT, true, 2>}) {
         CHECK_CUDA(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, tile_smem(NT)));
         int o = 0;
@@ -1883,6 +1877,7 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
     a.T = int(x.size(0));
     TORCH_CHECK(a.T <= g.TCAP, "T exceeds TCAP");
     a.H = g.H, a.I = g.I, a.EL = g.EL, a.W = g.world, a.TOPK = g.TOPK, a.TCAP = g.TCAP, a.rank = g.rank;
+    a.comb_row = comb_rx(g.H, true);
     a.chunk_rows = kDispChunks > 1 ? int((kChunkBytesW + pool_rx(g.H) - 1) / pool_rx(g.H)) : INT_MAX;
     a.swiglu_limit = float(swiglu_limit);
     a.xring = pool_rx(g.H) % 16 == 0;
@@ -1931,7 +1926,7 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
                     nt = e <= 8.f ? 1
                          : a.H >= 5120 ? (e < 16.f ? 2 : e < 32.f ? 4 : 8)
                                        : e < 32.f ? 2 : a.W <= 16 ? (e < 36.f ? 8 : 4) : e < 80.f ? 2 : 8;
-                // int8 partials beyond 16 ranks: 32-token items from e 72 (README shape EP32, HLJ: 3-13 % faster than
+                // 8-bit partials beyond 16 ranks: 32-token items from e 72 (README shape EP32, HLJ: 3-13 % faster than
                 // 16 at 112-256 tokens per rank; bf16 partials there are slower with them, the NIC tail grows)
                 else nt = e < 16.f ? 1 : (g.comb_mode != 0 && a.W > 16 && e >= 72.f) ? 4 : 2;
             }
@@ -1957,7 +1952,6 @@ void run(torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_w, torch::T
     };
     switch (g.comb_mode) {
         case 0: by_tile(std::integral_constant<int, 0>{}); break;
-        case 1: by_tile(std::integral_constant<int, 1>{}); break;
         default: by_tile(std::integral_constant<int, 2>{}); break;
     }
     CHECK_CUDA(cudaGetLastError());
