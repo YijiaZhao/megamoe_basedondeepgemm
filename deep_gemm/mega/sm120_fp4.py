@@ -25,6 +25,7 @@ _IMPLS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_IMPLS, 'sm120_fp4_mega_moe.cu')
 _GIN_SRC = os.path.join(_IMPLS, 'sm120_fp4_mega_moe_gin.cu')  # NIC transport session (host only)
 FORMATS = {'mxfp4': 32, 'nvfp4': 16, 'w4a8': 32}  # format -> values per block scale
+_COMB_MODES = {'bf16': 0, 'int8': 1, 'fp8': 2}  # combine (FC2 partial) row dtype -> the kernel's comb_mode
 # 'p2p': every peer over PCIe P2P (cudaIpc). Otherwise the buffer is one NCCL window and a per-pair transport table
 # (sm120_fp4_transport.py, the rules of FlashInfer's Cake SM120 MegaMoE) says which pairs use P2P stores (LSA) and
 # which NCCL GIN puts through the NIC. Which pairs can use P2P at all is NCCL's peer mapping of the window (e.g. on the
@@ -47,6 +48,10 @@ _GIN_CONTEXTS = 4  # GIN queue-pair sets the CTAs spread their puts over
 _WIDE_FLAGS, _WIDE_TAG = ['-DSM120_FP4_MAX_WORLD=32'], '_w32'
 _EXT = {}
 _KEY = {}
+# DG_SM120_DEFS: extra -D defines for experiments (space separated, e.g. 'SM120_PF0_MB=0'); they go into the extension
+# names so builds with different defines do not share a cache entry
+_EXTRA_DEFS = ['-D' + d for d in os.environ.get('DG_SM120_DEFS', '').split()]
+_DEFS_TAG = ('_' + '_'.join(d[2:].replace('=', '') for d in _EXTRA_DEFS)) if _EXTRA_DEFS else ''
 
 
 def _nccl():  # NCCL headers with the Device API and the library, from the nvidia-nccl wheel torch uses
@@ -69,7 +74,8 @@ def _build(name: str, source: str, cflags, nccl: bool):
         include, library = _nccl()
         extra = dict(extra_include_paths=[include], extra_ldflags=[library, f'-Wl,-rpath,{os.path.dirname(library)}'])
     return load(name=name, sources=[source], build_directory=build_dir,
-                extra_cuda_cflags=['-gencode=arch=compute_120a,code=sm_120a', '-O3', '-std=c++20', *cflags], **extra)
+                extra_cuda_cflags=['-gencode=arch=compute_120a,code=sm_120a', '-O3', '-std=c++20', *cflags,
+                                   *_EXTRA_DEFS], **extra)
 
 
 def _ext(fmt: str, gin_type: int = 0, world: int = 0):
@@ -79,7 +85,7 @@ def _ext(fmt: str, gin_type: int = 0, world: int = 0):
     key = (fmt, gin_type, wide)
     if key not in _EXT:
         name = f'sm120_fp4_mega_moe_{fmt}' + (f'_gin_{_GIN_BUILDS[gin_type][0]}' if gin_type else '') + \
-            (_WIDE_TAG if wide else '')
+            (_WIDE_TAG if wide else '') + _DEFS_TAG
         so = None if gin_type or wide else os.environ.get(f'DG_SM120_FP4_MEGA_MOE_SO_{fmt.upper()}')
         if so:
             spec = importlib.util.spec_from_file_location(name, so)
@@ -200,9 +206,10 @@ class Sm120Fp4MegaMoeBuffer:
                  comb_dtype: str = 'bf16'):
         assert fmt in FORMATS, fmt
         assert transport in TRANSPORTS or isinstance(transport, (tuple, list)), transport
-        # 'bf16': the FC2 partials go back as bf16. 'int8': int8 with an fp32 scale per 128 columns, 0.52x the bytes
-        # back (README shape: 3856 vs 7680 B per copy); lossy (~0.4 % relative per partial), opt-in
-        assert comb_dtype in ('bf16', 'int8'), comb_dtype
+        # 'bf16' (default, the reference precision): the FC2 partials go back as bf16. 'int8' / 'fp8' (E4M3): one byte
+        # per value with an fp32 scale per 128 columns, 0.52x the bytes back (README shape: 3856 vs 7680 B per copy).
+        # Both LOSSY, opt-in
+        assert comb_dtype in _COMB_MODES, comb_dtype
         self.comb_dtype = comb_dtype
         self.group, self.fmt = group, fmt
         self.rank, self.world = group.rank(), group.size()
@@ -216,7 +223,7 @@ class Sm120Fp4MegaMoeBuffer:
         self.transport = 'p2p' if self.world == 1 else (tuple(transport) if isinstance(transport, list) else transport)
         self.transport_table, self.transport_report, self.gin_mask = None, None, 0
         key = (self.rank, self.world, self.num_local_experts, num_max_tokens_per_rank, hidden, intermediate_hidden,
-               num_topk, comb_dtype == 'int8')
+               num_topk, _COMB_MODES[comb_dtype])
         if fmt not in _KEY:
             if self.transport == 'p2p':
                 ext = _ext(fmt, world=self.world)
@@ -292,7 +299,7 @@ class Sm120Fp4MegaMoeBuffer:
 
     def _partial_row_bytes(self) -> int:  # the kernel's comb_rx
         h = self.hidden
-        return h + (h // 128 * 4 + 15) // 16 * 16 if self.comb_dtype == 'int8' else 2 * h
+        return h + (h // 128 * 4 + 15) // 16 * 16 if self.comb_dtype != 'bf16' else 2 * h
 
     def _deployment_key(self, T, pair_ok, gin_ok):
         hosts = [None] * self.world

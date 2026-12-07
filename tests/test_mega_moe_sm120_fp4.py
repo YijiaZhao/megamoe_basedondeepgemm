@@ -37,7 +37,7 @@ fp4 = _load('sm120_fp4')
 E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
 LIMIT = 10.0
 A1, A2 = 4.0 / 2688, 64.0 / 2688  # NVFP4 FC1 / FC2 input global scales (amax / (6 * 448))
-COMB = os.environ.get('COMB', 'bf16')  # the buffer's comb_dtype: bf16 (default) or int8 FC2 partials
+COMB = os.environ.get('COMB', 'bf16')  # the buffer's comb_dtype: bf16 (default), int8 or fp8 FC2 partials (lossy)
 
 
 def e2m1_rn(v):  # round to the E2M1 grid, nearest even code, saturating at 6
