@@ -166,7 +166,7 @@ def main():
     p.add_argument("--activation-clamp", type=float, default=10.0)
     p.add_argument("--seeds", type=int, default=2)
     p.add_argument("--routing", choices=["balanced", "concentrated", "random"], default="balanced")
-    p.add_argument("--tile-tokens", type=int, default=0, choices=[0, 8, 16, 32])
+    p.add_argument("--tile-tokens", type=int, default=0, choices=[0, 8, 16, 24, 32, 40, 48, 56, 64])
     p.add_argument("--iters", type=int, default=30)
     p.add_argument("--bf16-in", action="store_true", help="v2 QoQ EP8: bf16 input, quantised inside the launch")
     p.add_argument("--layers", type=int, default=1,

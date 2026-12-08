@@ -100,7 +100,7 @@ constexpr int kBlkBytes = 256 * 80;                // one K128 block of a weight
 constexpr int kNbPerWarp = 2;
 constexpr int kRowsPerItem = kWarps * kNbPerWarp * 16;  // 256 = one packed weight tile
 constexpr int kTile = 8;
-constexpr int kMaxNt = 4;
+constexpr int kMaxNt = 8;
 constexpr int kMaxWorld = 16;
 constexpr int kMaxEl = 128;
 constexpr int kMaxKb = 64;  // K <= 8192
@@ -113,6 +113,11 @@ constexpr int kCtrCompact = 6;  // CTAs done compacting the pool rows
 constexpr int kCtrFlag = 8, kCtrL1 = 16;
 // Counter regions are sized from the caller's token capacity, not a fixed tile ceiling.
 constexpr int kCtrTileX = kCtrL1 + kMaxEl;
+constexpr int kMaxGinCtx = 8;
+// GIN counter offsets relative to Args::ctr_row_done (even-aligned for uint64_t gin_cum):
+// [0..15]: uint64_t gin_cum[8]; [16..23]: ctr_in_send[8]; [24]: ctr_in_rdy; [32..39]: ctr_out_send[8];
+// [40..47]: ctr_out_rdy[8]; [48..48 + W*EL): ctr_slot[W*EL].
+constexpr int kGinOffCum = 0, kGinOffInSend = 16, kGinOffInRdy = 24, kGinOffOutSend = 32, kGinOffOutRdy = 40, kGinOffSlot = 48;
 
 
 // a pool row: H E4M3 values, H/128 fp32 scales, then 16 bytes: int source token*8 + k, float top-k weight
@@ -171,6 +176,21 @@ __device__ __forceinline__ int ld_acquire_gpu(const int *p) {
     int v;
     asm volatile("ld.acquire.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+}
+__device__ __forceinline__ uint4 ld_cg_u4(const void *p) {
+    uint4 r;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ long long ld_cg_i64(const void *p) {
+    long long r;
+    asm volatile("ld.global.cg.s64 %0, [%1];" : "=l"(r) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ float ld_cg_f32(const void *p) {
+    float r;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(p));
+    return r;
 }
 __device__ __forceinline__ void st_flag(int *p, int v) { *reinterpret_cast<volatile int *>(p) = v; }
 __device__ __forceinline__ bool wait_ge(const int *p, int v, bool sys) {
@@ -283,25 +303,137 @@ __device__ __forceinline__ void wgmma_rs_first(float (&d)[8], const uint32_t (&a
                  : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
 }
+#define DG_O4(c, d, b) c(d[(b) + 0]), c(d[(b) + 1]), c(d[(b) + 2]), c(d[(b) + 3])
+#define DG_O12(c, d) DG_O4(c, d, 0), DG_O4(c, d, 4), DG_O4(c, d, 8)
+#define DG_O16(c, d) DG_O12(c, d), DG_O4(c, d, 12)
+#define DG_O20(c, d) DG_O16(c, d), DG_O4(c, d, 16)
+#define DG_O24(c, d) DG_O20(c, d), DG_O4(c, d, 20)
+#define DG_O28(c, d) DG_O24(c, d), DG_O4(c, d, 24)
+#define DG_O32(c, d) DG_O28(c, d), DG_O4(c, d, 28)
+
+__device__ __forceinline__ void wgmma_rs(int (&d)[12], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n24k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1;\n"
+                 : DG_O12("+r", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(int (&d)[12], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n24k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 0;\n"
+                 : DG_O12("=r", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(float (&d)[12], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n24k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 1, 1, 1;\n"
+                 : DG_O12("+f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(float (&d)[12], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n24k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11}, {%12,%13,%14,%15}, %16, 0, 1, 1;\n"
+                 : DG_O12("=f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
 __device__ __forceinline__ void wgmma_rs(int (&d)[16], const uint32_t (&a)[4], uint64_t desc) {
     asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1;\n"
-                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+                 : DG_O16("+r", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
 }
 __device__ __forceinline__ void wgmma_rs_first(int (&d)[16], const uint32_t (&a)[4], uint64_t desc) {
     asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 0;\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]), "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+                 : DG_O16("=r", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
 }
 __device__ __forceinline__ void wgmma_rs(float (&d)[16], const uint32_t (&a)[4], uint64_t desc) {
     asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1;\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+                 : DG_O16("+f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
 }
 __device__ __forceinline__ void wgmma_rs_first(float (&d)[16], const uint32_t (&a)[4], uint64_t desc) {
     asm volatile("wgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 0, 1, 1;\n"
-                 : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+                 : DG_O16("=f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(float (&d)[20], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19}, {%20,%21,%22,%23}, %24, 1, 1, 1;\n"
+                 : DG_O20("+f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(float (&d)[20], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19}, {%20,%21,%22,%23}, %24, 0, 1, 1;\n"
+                 : DG_O20("=f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(int (&d)[24], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n48k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, {%24,%25,%26,%27}, %28, 1;\n"
+                 : DG_O24("+r", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(int (&d)[24], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n48k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, {%24,%25,%26,%27}, %28, 0;\n"
+                 : DG_O24("=r", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(float (&d)[24], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n48k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, {%24,%25,%26,%27}, %28, 1, 1, 1;\n"
+                 : DG_O24("+f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(float (&d)[24], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n48k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, {%24,%25,%26,%27}, %28, 0, 1, 1;\n"
+                 : DG_O24("=f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(float (&d)[28], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n56k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27}, {%28,%29,%30,%31}, %32, 1, 1, 1;\n"
+                 : DG_O28("+f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(float (&d)[28], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n56k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27}, {%28,%29,%30,%31}, %32, 0, 1, 1;\n"
+                 : DG_O28("=f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(int (&d)[32], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%32,%33,%34,%35}, %36, 1;\n"
+                 : DG_O32("+r", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(int (&d)[32], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.s32.u8.s8 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%32,%33,%34,%35}, %36, 0;\n"
+                 : DG_O32("=r", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs(float (&d)[32], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%32,%33,%34,%35}, %36, 1, 1, 1;\n"
+                 : DG_O32("+f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+__device__ __forceinline__ void wgmma_rs_first(float (&d)[32], const uint32_t (&a)[4], uint64_t desc) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%32,%33,%34,%35}, %36, 0, 1, 1;\n"
+                 : DG_O32("=f", d) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc));
+}
+// Hopper s32.u8.s8 lacks native N=40/56: issue 32 + 8 (NT=5) and 32 + 24 (NT=7) sharing the register A operand.
+__device__ __forceinline__ void wgmma_step(int (&d)[20], const uint32_t (&a)[4], uint64_t desc, uint64_t desc2) {
+    wgmma_rs(reinterpret_cast<int (&)[16]>(d[0]), a, desc);
+    wgmma_rs(reinterpret_cast<int (&)[4]>(d[16]), a, desc2);
+}
+__device__ __forceinline__ void wgmma_step_first(int (&d)[20], const uint32_t (&a)[4], uint64_t desc, uint64_t desc2) {
+    wgmma_rs_first(reinterpret_cast<int (&)[16]>(d[0]), a, desc);
+    wgmma_rs_first(reinterpret_cast<int (&)[4]>(d[16]), a, desc2);
+}
+__device__ __forceinline__ void wgmma_step(int (&d)[28], const uint32_t (&a)[4], uint64_t desc, uint64_t desc2) {
+    wgmma_rs(reinterpret_cast<int (&)[16]>(d[0]), a, desc);
+    wgmma_rs(reinterpret_cast<int (&)[12]>(d[16]), a, desc2);
+}
+__device__ __forceinline__ void wgmma_step_first(int (&d)[28], const uint32_t (&a)[4], uint64_t desc, uint64_t desc2) {
+    wgmma_rs_first(reinterpret_cast<int (&)[16]>(d[0]), a, desc);
+    wgmma_rs_first(reinterpret_cast<int (&)[12]>(d[16]), a, desc2);
+}
+template <typename T, int N>
+__device__ __forceinline__ void wgmma_step(T (&d)[N], const uint32_t (&a)[4], uint64_t desc, uint64_t) {
+    wgmma_rs(d, a, desc);
+}
+template <typename T, int N>
+__device__ __forceinline__ void wgmma_step_first(T (&d)[N], const uint32_t (&a)[4], uint64_t desc, uint64_t) {
+    wgmma_rs_first(d, a, desc);
+}
+
+__host__ __device__ constexpr int stages_for(int nt, bool compact) {
+    if (nt <= 1) return H20V2_STAGES;
+    if (nt <= 3) return 3;
+    if (nt == 4) return 7;
+    if (nt == 5) return 6;
+    if (nt == 6) return compact ? 6 : 5;
+    if (nt == 7) return 5;
+    return compact ? 5 : 4;
+}
+__host__ __device__ constexpr int wblk_for(int nt, bool compact) {
+    return 256 * (nt <= 2 ? 80 : (compact ? 68 : 80));
+}
+__host__ __device__ constexpr int stage_bytes_for(int nt, bool compact) {
+    return wblk_for(nt, compact) + nt * 1024;
+}
+__host__ __device__ constexpr int dyn_smem_for(int nt, bool compact) {
+    return stages_for(nt, compact) * stage_bytes_for(nt, compact);
 }
 // K-major 128B-swizzled B tile (8 token rows of 128 B per K128 block, blocks 1 KB apart)
 __device__ __forceinline__ uint64_t b_desc(const void *p) {
@@ -328,7 +460,10 @@ template <int NT, bool Compact>
 __device__ __forceinline__ void item_gemm(float (&fin)[NT][2][4], int KB, const uint8_t *ring, uint64_t *full,
                                           uint64_t *empty, int &st, const float *xs, const int *xq, const uint2 *lut,
                                           int warp, int lane) {
-    constexpr int kStages = NT == 1 ? H20V2_STAGES : 3;
+    constexpr int kStages = stages_for(NT, Compact);
+    constexpr int kWBlk = wblk_for(NT, Compact);
+    constexpr int kStageBytes = stage_bytes_for(NT, Compact);
+    constexpr int kRowGroups = (NT <= 2 || (!H20V2_GIN && NT == 4)) ? 2 : 1;
     const int g = lane / 4, c = lane % 4, wg = warp / 4, wi = warp % 4;
 #pragma unroll
     for (int sub = 0; sub < NT; ++sub)
@@ -358,8 +493,7 @@ __device__ __forceinline__ void item_gemm(float (&fin)[NT][2][4], int KB, const 
 #endif
         }
         bar_wait(full + d, ph);
-        const uint8_t *sl = ring + d * (kBlkBytes + NT * 1024);
-        constexpr int kRowGroups = 2;
+        const uint8_t *sl = ring + d * kStageBytes;
 #pragma unroll
         for (int row_base = 0; row_base < 2; row_base += kRowGroups) {
             uint4 w[kRowGroups][2];
@@ -411,13 +545,14 @@ __device__ __forceinline__ void item_gemm(float (&fin)[NT][2][4], int KB, const 
 #pragma unroll
                     for (int i = 0; i < 4; ++i) fence_r(af[j][q][i]);
             asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-            const uint64_t desc = b_desc(sl + kBlkBytes);
+            const uint64_t desc = b_desc(sl + kWBlk);
+            const uint64_t desc2 = NT > 4 ? b_desc(sl + kWBlk + 4 * 1024) : 0;
 #pragma unroll
-            for (int j = 0; j < kRowGroups; ++j) wgmma_rs_first(acc[j], af[j][0], desc);
+            for (int j = 0; j < kRowGroups; ++j) wgmma_step_first(acc[j], af[j][0], desc, desc2);
 #pragma unroll
             for (int q = 1; q < 4; ++q)
 #pragma unroll
-                for (int j = 0; j < kRowGroups; ++j) wgmma_rs(acc[j], af[j][q], desc + uint64_t(q * 2));
+                for (int j = 0; j < kRowGroups; ++j) wgmma_step(acc[j], af[j][q], desc + uint64_t(q * 2), desc2 + uint64_t(q * 2));
             asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
 #pragma unroll
             for (int j = 0; j < kRowGroups; ++j)
@@ -435,8 +570,8 @@ __device__ __forceinline__ void item_gemm(float (&fin)[NT][2][4], int KB, const 
                 for (int q = 0; q < 4; ++q)
 #pragma unroll
                     for (int i = 0; i < 4; ++i) fence_r(af[j][q][i]);
-            if constexpr (NT == 1 && H20V2_SMALL_PIPE) {
-                // All shared-memory operands are retired; promotion uses registers only.
+            if (row_base + kRowGroups == 2 && (H20V2_GIN || NT != 2) && H20V2_SMALL_PIPE) {
+                // All shared-memory operands for this K128 block are retired; release the ring slot immediately.
                 __syncwarp();
                 if (lane == 0) bar_arrive(empty + d);
                 if (++d == kStages) d = 0, ph ^= 1u;
@@ -469,17 +604,16 @@ __device__ __forceinline__ void item_gemm(float (&fin)[NT][2][4], int KB, const 
                 }
             }
         }
-        if constexpr (!(NT == 1 && H20V2_SMALL_PIPE)) {
+        if constexpr (!((H20V2_GIN || NT != 2) && H20V2_SMALL_PIPE)) {
             __syncwarp();
             if (lane == 0) bar_arrive(empty + d);
             if (++d == kStages) d = 0, ph ^= 1u;
         }
-
     }
 }
 
 struct Map {
-    int cnt[kMaxWorld][kMaxEl];
+    int cnt[H20V2_GIN ? 8 : kMaxWorld][kMaxEl];
     int ne[kMaxEl];
     int tok_prefix[kMaxEl + 1];
     int tiles_prefix[kMaxEl + 1];
@@ -521,15 +655,41 @@ __device__ __forceinline__ void item_decode(int item, int ntiles, int nblk1, int
         l1 = false, tile_g = ntiles - lag + j / nblk2, rb = j % nblk2;
     }
 }
-__device__ __forceinline__ int first_item(unsigned block, unsigned grid) { return int(grid - 1 - block); }
+__device__ __forceinline__ int first_item(unsigned block, unsigned grid) { return int(grid - 1u - block); }
 
-template <int NT, bool Compact, bool WideCounts = false>
-__global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
+#if H20V2_GIN_DEVICE
+__device__ __forceinline__ void gin_put_inline(const void *comm, void *win_p, uint32_t node, int ctx, uint64_t dst,
+                                               uint64_t src, uint64_t bytes, uint32_t sig) {
+    const ncclDevComm &c = *static_cast<const ncclDevComm *>(comm);
+    const ncclWindow_t win = static_cast<ncclWindow_t>(win_p);
+    ncclGin(c, ctx).put(ncclTeamWorld(c), int(1u - node), win, dst, win, src, bytes,
+                        ncclGin_SignalInc{ncclGinSignal_t(sig)});
+}
+__device__ __forceinline__ bool gin_wait_inline(const void *comm, int ctx, uint32_t sig, uint64_t target) {
+    const ncclDevComm &c = *static_cast<const ncclDevComm *>(comm);
+    const uint64_t t0 = gtime();
+    while (ncclGin(c, ctx).readSignal(ncclGinSignal_t(sig)) < target)
+        if (gtime() - t0 > kSpinNs) return false;
+    return true;
+}
+__device__ __noinline__ void gin_put_call(const void *comm, void *win_p, uint32_t node, int ctx, uint64_t dst,
+                                          uint64_t src, uint64_t bytes, uint32_t sig) {
+    gin_put_inline(comm, win_p, node, ctx, dst, src, bytes, sig);
+}
+__device__ __noinline__ bool gin_wait_call(const void *comm, int ctx, uint32_t sig, uint64_t target) {
+    return gin_wait_inline(comm, ctx, sig, target);
+}
+#endif
+
+template <int NT, bool Compact, bool WideCounts = false, bool SmallGin = false>
+__global__ void __launch_bounds__(kThreads, NT >= 4 ? 1 : H20V2_CPS)
     h20_v2_mega_moe_kernel(Args a, const __grid_constant__ CUtensorMap tm_x, const __grid_constant__ CUtensorMap tm_inter) {
-    static_assert(NT == 1 || NT == 2 || NT == 4, "8, 16 or 32 tokens per item");
-    constexpr int kStages = NT == 1 ? H20V2_STAGES : 3;
+    static_assert(NT >= 1 && NT <= 8, "8..64 tokens per item");
+    constexpr int kStages = stages_for(NT, Compact);
     constexpr int kWeightBytes = 256 * (Compact ? 68 : 80);
-    constexpr int kStageBytes = kBlkBytes + NT * 1024;
+    constexpr int kWBlk = wblk_for(NT, Compact);
+    constexpr int kStageBytes = stage_bytes_for(NT, Compact);
+    constexpr int kEbufSlots = NT == 3 ? 1 : 2;
     constexpr int kT = kTile * NT;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int H = a.H, I = a.I, EL = a.EL, W = a.W, TOPK = a.TOPK, TCAP = a.TCAP;
@@ -540,12 +700,12 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
     __shared__ uint64_t s_full[kStages], s_empty[kStages];
     __shared__ uint64_t s_mfull[2], s_mempty[2];  // item mailbox: producer -> math warps
     __shared__ int s_mail[2];
-    // math -> epilogue warp hand-off, two slots: L1 [tok][128] fp32 SwiGLU outputs / L2 [tok][256] bf16 partials,
+    // math -> epilogue warp hand-off: L1 [tok][128] fp32 SwiGLU outputs / L2 [tok][256] bf16 partials,
     // the tokens' info and the item (expert, tile, rb | l1 << 16, valid tokens; expert < 0: no more items)
-    __shared__ __align__(16) uint8_t s_ebuf[2][kT * kRowsPerItem * 2];
-    __shared__ int4 s_einfo[2][kT], s_eitem[2];
-    __shared__ uint64_t s_efull[2], s_eempty[2];
-    // dynamic: ring of kStages x (weight K128 block 20 KB | token K128 block 1 KB, 128B swizzle)
+    __shared__ __align__(16) uint8_t s_ebuf[kEbufSlots][kT * kRowsPerItem * 2];
+    __shared__ int4 s_einfo[kEbufSlots][kT], s_eitem[kEbufSlots];
+    __shared__ uint64_t s_efull[kEbufSlots], s_eempty[kEbufSlots];
+    // dynamic: ring of kStages x (weight K128 block | token K128 blocks, 128B swizzle)
     extern __shared__ __align__(1024) uint8_t ring[];
 
     // stamps (thread 0, globaltimer ns): 0 start 1 dispatched 10 map 2 rows in 3 work end 4 combine flags 5 end;
@@ -559,75 +719,108 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
         s_put_t = s_wait_ns = 0;
         for (int d = 0; d < kStages; ++d) bar_init(s_full + d, 1), bar_init(s_empty + d, kWarps);
         for (int q = 0; q < 2; ++q) bar_init(s_mfull + q, 1), bar_init(s_mempty + q, kWarps);
-        for (int q = 0; q < 2; ++q) bar_init(s_efull + q, 1), bar_init(s_eempty + q, 1);
+        for (int q = 0; q < kEbufSlots; ++q) bar_init(s_efull + q, 1), bar_init(s_eempty + q, 1);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
     int st = 0;  // weight ring stages issued (producer) / consumed (math warps)
     const int epoch = s_epoch;
-    int *ctr = a.ctr;
 
-    // ---------------- EP16: the own rows to the rail peer (one put), then wait for the peer's
-    // uint4 activation copies require both row starts and the receive region to be 16-byte aligned.
-    const int RB = (H + H / 32 + TOPK * 12 + 15) & ~15;  // NIC row plus tail padding
-    const uint64_t in_send = 0, in_recv = uint64_t(a.gin.max_own) * RB;
-    const uint64_t y_send = 2ull * a.gin.max_own * RB, y_recv = y_send + uint64_t(a.gin.max_own) * H * 2;
-    const uint64_t epoch_off = y_recv + uint64_t(a.gin.max_own) * H * 2;  // + 4: send counter
-#if H20V2_GIN_DEVICE
-    const auto gin_put = [&](uint64_t dst, uint64_t src, uint64_t bytes, uint32_t sig) {
-        const ncclDevComm &c = *static_cast<const ncclDevComm *>(a.gin.comm);
-        const ncclWindow_t win = static_cast<ncclWindow_t>(a.gin.win);
-        ncclGin(c, int(sig % a.gin.num_contexts))
-            .put(ncclTeamWorld(c), int(1u - a.gin.node), win, dst, win, src, bytes, ncclGin_SignalInc{ncclGinSignal_t(sig)});
-    };
-    const auto gin_wait = [&](uint32_t sig) -> bool {
-        const ncclDevComm &c = *static_cast<const ncclDevComm *>(a.gin.comm);
-        const uint64_t t0 = gtime();
-        while (ncclGin(c, int(sig % a.gin.num_contexts)).readSignal(ncclGinSignal_t(sig)) < uint64_t(epoch))
-            if (gtime() - t0 > kSpinNs) return false;
-        return true;
-    };
+    // ---------------- EP16: multi-QP rail exchange overlapped with local-node own-row dispatch
     {
-        const int nx = a.Town * (H / 16), nsf = a.Town * (H / 128), nk = a.Town * TOPK;
-        const int nitems = nx + nsf + 2 * nk, gthreads = int(gridDim.x * blockDim.x);
-        const int gtid = int(blockIdx.x * blockDim.x + threadIdx.x);
-        const int nwarps = (min(nitems, gthreads) + 31) / 32;
-        if (gtid / 32 < nwarps) {
-            for (int i = gtid; i < nitems; i += gthreads) {
-                if (i < nx) {
-                    const int t = i / (H / 16), q = i % (H / 16);
-                    reinterpret_cast<uint4 *>(a.gin.base + in_send + uint64_t(t) * RB)[q] = __ldg(reinterpret_cast<const uint4 *>(a.x + size_t(t) * H) + q);
-                } else if (i < nx + nsf) {
-                    const int j = i - nx, t = j / (H / 128), q = j % (H / 128);
-                    reinterpret_cast<float *>(a.gin.base + in_send + uint64_t(t) * RB + H)[q] = __ldg(a.x_sf + j);
-                } else if (i < nx + nsf + nk) {
-                    const int j = i - nx - nsf, t = j / TOPK;
-                    reinterpret_cast<long long *>(a.gin.base + in_send + uint64_t(t) * RB + H + H / 32)[j % TOPK] =
-                        __ldg(reinterpret_cast<const long long *>(a.topk_ids) + j);
-                } else {
-                    const int j = i - nx - nsf - nk, t = j / TOPK;
-                    reinterpret_cast<float *>(a.gin.base + in_send + uint64_t(t) * RB + H + H / 32 + TOPK * 8)[j % TOPK] = __ldg(a.topk_w + j);
+        int *ctr = a.ctr;
+        const int RB = (H + H / 32 + TOPK * 12 + 15) & ~15;  // NIC row plus tail padding
+        const uint64_t in_send = 0, in_recv = uint64_t(a.gin.max_own) * RB;
+        const int nctx_active = H20V2_GIN ? (a.Town >= 16 ? min(min(int(a.gin.num_contexts), kMaxGinCtx), a.Town) : (a.Town > 0 ? 1 : 0)) : 0;
+#if H20V2_GIN_DEVICE
+        unsigned long long *gin_cum = reinterpret_cast<unsigned long long *>(ctr + a.ctr_row_done + kGinOffCum);
+        const auto gin_put_ctx = [&](int ctx, uint64_t dst, uint64_t src, uint64_t bytes, uint32_t sig) {
+            if constexpr (NT <= 3)
+                gin_put_inline(a.gin.comm, a.gin.win, a.gin.node, ctx, dst, src, bytes, sig);
+            else
+                gin_put_call(a.gin.comm, a.gin.win, a.gin.node, ctx, dst, src, bytes, sig);
+        };
+        const auto gin_wait_ctx = [&](int ctx, uint32_t sig, uint64_t target) -> bool {
+            if constexpr (NT <= 3)
+                return gin_wait_inline(a.gin.comm, ctx, sig, target);
+            else
+                return gin_wait_call(a.gin.comm, ctx, sig, target);
+        };
+        if constexpr (SmallGin) {
+            // Exact main multi-warp burst copy across CTAs 0..n_in_ctas-1, using GPU-L2 counter + single system fence!
+            const int nx = a.Town * (H / 16), nsf = a.Town * (H / 128), nk = a.Town * TOPK;
+            const int nitems = nx + nsf + 2 * nk, gthreads = int(gridDim.x * blockDim.x);
+            const int gtid = int(blockIdx.x * blockDim.x + threadIdx.x);
+            const int nwarps = (min(nitems, gthreads) + 31) / 32;
+            if (gtid / 32 < nwarps) {
+                for (int i = gtid; i < nitems; i += gthreads) {
+                    if (i < nx) {
+                        const int t = i / (H / 16), q = i % (H / 16);
+                        reinterpret_cast<uint4 *>(a.gin.base + in_send + uint64_t(t) * RB)[q] =
+                            __ldg(reinterpret_cast<const uint4 *>(a.x + size_t(t) * H) + q);
+                    } else if (i < nx + nsf) {
+                        const int j = i - nx, t = j / (H / 128), q = j % (H / 128);
+                        reinterpret_cast<float *>(a.gin.base + in_send + uint64_t(t) * RB + H)[q] = __ldg(a.x_sf + j);
+                    } else if (i < nx + nsf + nk) {
+                        const int j = i - nx - nsf, t = j / TOPK;
+                        reinterpret_cast<long long *>(a.gin.base + in_send + uint64_t(t) * RB + H + H / 32)[j % TOPK] =
+                            __ldg(reinterpret_cast<const long long *>(a.topk_ids) + j);
+                    } else {
+                        const int j = i - nx - nsf - nk, t = j / TOPK;
+                        reinterpret_cast<float *>(a.gin.base + in_send + uint64_t(t) * RB + H + H / 32 + TOPK * 8)[j % TOPK] =
+                            __ldg(a.topk_w + j);
+                    }
+                }
+                __syncwarp();
+                if (lane == 0) {
+                    __threadfence();
+                    int *cnt_p = ctr + a.ctr_row_done + kGinOffInSend;
+                    if (atomicAdd(cnt_p, 1) == nwarps - 1) {
+                        *cnt_p = 0;
+                        __threadfence_system();
+                        gin_put_ctx(0, in_recv, in_send, uint64_t(a.Town) * RB, 0);
+                    }
+                }
+                __syncwarp();
+            }
+        } else {
+            const int gw = int(blockIdx.x * (blockDim.x / 32) + warp);
+            if (gw >= 1 && gw < 1 + nctx_active * 32) {
+                const int sc = (gw - 1) / 32, lw = (gw - 1) % 32;
+                const int r0 = sc * a.Town / nctx_active, r1 = (sc + 1) * a.Town / nctx_active;
+                const int nrows_s = r1 - r0, nw_s = min(nrows_s, 32);
+                if (lw < nw_s) {
+                    for (int t = r0 + lw; t < r1; t += nw_s) {
+                        uint8_t *dst_row = a.gin.base + in_send + uint64_t(t) * RB;
+                        const uint4 *sx4 = reinterpret_cast<const uint4 *>(a.x + size_t(t) * H);
+                        uint4 *dx4 = reinterpret_cast<uint4 *>(dst_row);
+                        for (int q = lane; q < H / 16; q += 32) dx4[q] = __ldg(sx4 + q);
+                        float *dsf = reinterpret_cast<float *>(dst_row + H);
+                        const float *ssf = a.x_sf + size_t(t) * (H / 128);
+                        for (int q = lane; q < H / 128; q += 32) dsf[q] = __ldg(ssf + q);
+                        if (lane < TOPK) {
+                            reinterpret_cast<long long *>(dst_row + H + H / 32)[lane] = __ldg(reinterpret_cast<const long long *>(a.topk_ids) + t * TOPK + lane);
+                            reinterpret_cast<float *>(dst_row + H + H / 32 + TOPK * 8)[lane] = __ldg(a.topk_w + t * TOPK + lane);
+                        }
+                    }
+                    __syncwarp();
+                    if (lane == 0) {
+                        if (nw_s == 1) {
+                            __threadfence_system();
+                            gin_put_ctx(sc, in_recv + uint64_t(r0) * RB, in_send + uint64_t(r0) * RB, uint64_t(nrows_s) * RB, 0);
+                        } else {
+                            __threadfence();
+                            int *cnt_p = ctr + a.ctr_row_done + kGinOffInSend + sc;
+                            if (atomicAdd(cnt_p, 1) == nw_s - 1) {
+                                *cnt_p = 0;
+                                __threadfence_system();
+                                gin_put_ctx(sc, in_recv + uint64_t(r0) * RB, in_send + uint64_t(r0) * RB, uint64_t(nrows_s) * RB, 0);
+                            }
+                        }
+                    }
                 }
             }
-            __syncwarp();
-            if (lane == 0) {
-                __threadfence_system();
-                auto *counter = reinterpret_cast<unsigned *>(a.gin.base + epoch_off + 4);
-                if (atomicAdd(counter, 1u) + 1u == unsigned(nwarps)) {
-                    *counter = 0u;
-                    __threadfence_system();
-                    gin_put(in_recv, in_send, uint64_t(a.Town) * RB, 0);
-                }
-            }
-            __syncwarp();
         }
-        if (threadIdx.x == 0 && !gin_wait(0)) {  // timed out: recorded; the later waits time out as well
-            atomicExch(ctr + kCtrErr, kErrDispatchWait);
-            s_ok = 0;
-        }
-        __syncthreads();
-        st_[14] = gtime();
-    }
 #endif
     // token t (< Town: own, else the rail peer's row t - Town): rows, scales, node-local expert ids, weights
     const uint8_t *peer_rows = a.gin.base + in_recv;
@@ -642,17 +835,272 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
         if (!H20V2_GIN) return int(a.topk_ids[u]);
         const int t = u / TOPK;
         const long long e = t < a.Town ? a.topk_ids[u]
-                                       : __ldcv(reinterpret_cast<const long long *>(peer_rows + size_t(t - a.Town) * RB + H + H / 32) + u % TOPK);
+                                       : ld_cg_i64(reinterpret_cast<const long long *>(peer_rows + size_t(t - a.Town) * RB + H + H / 32) + u % TOPK);
         const long long first = (long long)a.gin.node * EL * W;
         return (e >= first && e < first + EL * W) ? int(e - first) : -1;
     };
     const auto tok_w = [&](int u) -> float {
         const int t = u / TOPK;
         return (H20V2_GIN && t >= a.Town)
-                   ? __ldcv(reinterpret_cast<const float *>(peer_rows + size_t(t - a.Town) * RB + H + H / 32 + TOPK * 8) + u % TOPK)
+                   ? ld_cg_f32(reinterpret_cast<const float *>(peer_rows + size_t(t - a.Town) * RB + H + H / 32 + TOPK * 8) + u % TOPK)
                    : a.topk_w[u];
     };
 
+#if H20V2_GIN_DEVICE
+    // ---------------- EP16 pipelined path (with dedicated SmallGin <= 8 fast path)
+    if constexpr (SmallGin) {
+        const int route_cta = int(gridDim.x) - 1;
+        bool did_push = false;
+        // 1) Route CTA counts own routes while NIC transfer is in flight
+        if (int(blockIdx.x) == route_cta) {
+            for (int u = threadIdx.x; u < W * EL; u += blockDim.x) m.cnt[u / EL][u % EL] = 0;
+            __syncthreads();
+            for (int u = threadIdx.x; u < a.Town * TOPK; u += blockDim.x) {
+                const int e = tok_e(u);
+                if (e >= 0) atomicAdd(&m.cnt[e / EL][e % EL], 1);
+            }
+            __syncthreads();
+        }
+        __shared__ int s_rowk[kTopkMax], s_dstk[kTopkMax];
+        const int RX = pool_rx(H), nq = RX / 16 - 1;
+        const auto push_one_tok = [&](int t, bool peer_src) {
+            if (warp < TOPK) {
+                const int e = tok_e(t * TOPK + warp);
+                int slot = 0;
+                for (int u = lane; u < t * TOPK; u += 32) slot += (tok_e(u) == e);
+#pragma unroll
+                for (int o = 16; o; o >>= 1) slot += __shfl_xor_sync(0xffffffffu, slot, o);
+                if (lane == 0) {
+                    if (e < 0) {
+                        s_rowk[warp] = -1;
+                    } else {
+                        const int dst = e / EL, el = e % EL;
+                        const int row = (el * W + a.rank) * TCAP + slot;
+                        s_rowk[warp] = row, s_dstk[warp] = dst;
+                        uint8_t *rec = a.peers.pool[dst] + size_t(row) * RX;
+                        const float wk = tok_w(t * TOPK + warp);
+                        *reinterpret_cast<int4 *>(rec + RX - 16) = make_int4(t * 8 + warp, __float_as_int(wk), 0, 0);
+                    }
+                }
+            }
+            __syncthreads();
+            did_push = true;
+            const uint4 *xs4 = reinterpret_cast<const uint4 *>(tok_x(t));
+            const uint4 *ss4 = reinterpret_cast<const uint4 *>(tok_sf(t));
+#if H20V2_QOQ
+            __shared__ __align__(16) int s_xsum[kMaxKb];
+            const int one = 0x01010101;
+            for (int q0 = 0; q0 < H / 16; q0 += int(blockDim.x)) {
+                const int q = q0 + int(threadIdx.x);
+                int psum = 0;
+                if (q < H / 16) {
+                    const uint4 v = peer_src ? ld_cg_u4(xs4 + q) : __ldg(xs4 + q);
+                    psum = __dp4a(int(v.x), one, __dp4a(int(v.y), one, __dp4a(int(v.z), one, __dp4a(int(v.w), one, 0))));
+                }
+                psum += __shfl_xor_sync(0xffffffffu, psum, 1);
+                psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+                psum += __shfl_xor_sync(0xffffffffu, psum, 4);
+                if (q < H / 16 && (lane & 7) == 0) s_xsum[q >> 3] = psum;
+            }
+            __syncthreads();
+#endif
+            for (int q = threadIdx.x; q < nq; q += blockDim.x) {
+#if H20V2_QOQ
+                const uint4 v = q < H / 16                ? (peer_src ? ld_cg_u4(xs4 + q) : __ldg(xs4 + q))
+                                : q < H / 16 + H / 512 ? (peer_src ? ld_cg_u4(ss4 + (q - H / 16)) : __ldg(ss4 + (q - H / 16)))
+                                                       : reinterpret_cast<const uint4 *>(s_xsum)[q - H / 16 - H / 512];
+#else
+                const uint4 v = q < H / 16 ? (peer_src ? ld_cg_u4(xs4 + q) : __ldg(xs4 + q))
+                                           : (peer_src ? ld_cg_u4(ss4 + (q - H / 16)) : __ldg(ss4 + (q - H / 16)));
+#endif
+#pragma unroll
+                for (int k = 0; k < kTopkMax; ++k) {
+                    if (k >= TOPK || s_rowk[k] < 0) continue;
+                    reinterpret_cast<uint4 *>(a.peers.pool[s_dstk[k]] + size_t(s_rowk[k]) * RX)[q] = v;
+                }
+            }
+            __syncthreads();
+        };
+        // 2) Keep memory crossbar quiet during NIC RDMA flight; once peer rows land, push all 2*Town <= 16 rows in 1 CTA wave!
+        if (threadIdx.x == 0 && !gin_wait_ctx(0, 0, gin_cum[0] + 1)) {
+            atomicExch(ctr + kCtrErr, kErrDispatchWait);
+            s_ok = 0;
+        }
+        __syncthreads();
+        st_[14] = gtime();
+        if (!s_ok) goto exit_kernel;
+
+        // 3) Route CTA adds peer routes & publishes route counts while CTAs 0..a.T-1 push all rows in 1 parallel wave!
+        if (int(blockIdx.x) == route_cta) {
+            for (int u = a.Town * TOPK + threadIdx.x; u < a.T * TOPK; u += blockDim.x) {
+                const int e = tok_e(u);
+                if (e >= 0) atomicAdd(&m.cnt[e / EL][e % EL], 1);
+            }
+            __syncthreads();
+            const int rhalf = (epoch & 1) * W * EL;
+            for (int u = threadIdx.x; u < W * EL; u += blockDim.x) {
+                const int d = u / EL;
+                if (H20V2_RTAG && !WideCounts)
+                    st_flag(a.peers.route[d] + rhalf + a.rank * EL + u % EL, int((uint32_t(epoch) << 16) | uint32_t(m.cnt[d][u % EL])));
+                else
+                    a.peers.route[d][rhalf + a.rank * EL + u % EL] = m.cnt[d][u % EL];
+            }
+            if (!(H20V2_RTAG && !WideCounts)) {
+                __threadfence_system();
+                __syncthreads();
+                if (int(threadIdx.x) < W) st_flag(a.peers.route_flag[threadIdx.x] + a.rank, epoch);
+            }
+            __syncthreads();
+        }
+        if (int(blockIdx.x) < a.T) push_one_tok(int(blockIdx.x), int(blockIdx.x) >= a.Town);
+
+        if (did_push) __threadfence_system();
+        __syncthreads();
+        st_[1] = gtime();
+        if (threadIdx.x == 0) s_item = (atomicAdd(ctr + kCtrDispatch, 1) == int(gridDim.x) - 1);
+        __syncthreads();
+        if (s_item && int(threadIdx.x) < W) st_flag(a.peers.recv_flag[threadIdx.x] + a.rank, epoch);
+        __syncthreads();
+    } else {
+        const int route_cta = int(gridDim.x) - 1;
+        bool did_push = false;
+        if (int(blockIdx.x) == route_cta) {
+            for (int u = threadIdx.x; u < W * EL; u += blockDim.x) m.cnt[u / EL][u % EL] = 0;
+            __syncthreads();
+            for (int u = threadIdx.x; u < a.Town * TOPK; u += blockDim.x) {
+                const int e = tok_e(u);
+                if (e >= 0) atomicAdd(&m.cnt[e / EL][e % EL], 1);
+            }
+            __syncthreads();
+        }
+
+        __shared__ uint8_t *s_vptr[kTopkMax];
+        __shared__ int s_nvalid;
+        const int RX = pool_rx(H), nq = RX / 16 - 1;
+        int *slot_ctr = ctr + a.ctr_row_done + kGinOffSlot;
+
+        const auto push_token_range = [&](int t_begin, int t_end, int cta_begin, int cta_stride) {
+            if (int(blockIdx.x) < cta_begin) return;
+            for (int t = t_begin + (int(blockIdx.x) - cta_begin); t < t_end; t += cta_stride) {
+                const bool peer_src = (t >= a.Town);
+                if (warp == 0) {
+                    const int e = lane < TOPK ? tok_e(t * TOPK + lane) : -1;
+                    const unsigned vmask = __ballot_sync(0xffffffffu, e >= 0);
+                    const int nv = __popc(vmask);
+                    if (lane == 0) s_nvalid = nv;
+                    if (e >= 0) {
+                        const int slot = atomicAdd(slot_ctr + e, 1);
+                        const int dst = e / EL, el = e % EL;
+                        const int row = (el * W + a.rank) * TCAP + slot;
+                        const int idx = __popc(vmask & ((1u << lane) - 1u));
+                        uint8_t *rec = a.peers.pool[dst] + size_t(row) * RX;
+                        s_vptr[idx] = rec;
+                        const float wk = tok_w(t * TOPK + lane);
+                        *reinterpret_cast<int4 *>(rec + RX - 16) = make_int4(t * 8 + lane, __float_as_int(wk), 0, 0);
+                    }
+                }
+                __syncthreads();
+                const int nv = s_nvalid;
+                if (nv > 0) {
+                    did_push = true;
+                    const uint4 *xs4 = reinterpret_cast<const uint4 *>(tok_x(t));
+                    const uint4 *ss4 = reinterpret_cast<const uint4 *>(tok_sf(t));
+#if H20V2_QOQ
+                    __shared__ __align__(16) int s_xsum[kMaxKb];
+                    const int one = 0x01010101;
+                    for (int q0 = 0; q0 < H / 16; q0 += int(blockDim.x)) {
+                        const int q = q0 + int(threadIdx.x);
+                        int psum = 0;
+                        if (q < H / 16) {
+                            const uint4 v = peer_src ? ld_cg_u4(xs4 + q) : __ldg(xs4 + q);
+                            psum = __dp4a(int(v.x), one, __dp4a(int(v.y), one, __dp4a(int(v.z), one, __dp4a(int(v.w), one, 0))));
+                        }
+                        psum += __shfl_xor_sync(0xffffffffu, psum, 1);
+                        psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+                        psum += __shfl_xor_sync(0xffffffffu, psum, 4);
+                        if (q < H / 16 && (lane & 7) == 0) s_xsum[q >> 3] = psum;
+                    }
+                    __syncthreads();
+#endif
+                    for (int q = threadIdx.x; q < nq; q += blockDim.x) {
+#if H20V2_QOQ
+                        const uint4 v = q < H / 16                ? (peer_src ? ld_cg_u4(xs4 + q) : __ldg(xs4 + q))
+                                        : q < H / 16 + H / 512 ? (peer_src ? ld_cg_u4(ss4 + (q - H / 16)) : __ldg(ss4 + (q - H / 16)))
+                                                               : reinterpret_cast<const uint4 *>(s_xsum)[q - H / 16 - H / 512];
+#else
+                        const uint4 v = q < H / 16 ? (peer_src ? ld_cg_u4(xs4 + q) : __ldg(xs4 + q))
+                                                   : (peer_src ? ld_cg_u4(ss4 + (q - H / 16)) : __ldg(ss4 + (q - H / 16)));
+#endif
+                        for (int k = 0; k < nv; ++k)
+                            reinterpret_cast<uint4 *>(s_vptr[k])[q] = v;
+                    }
+                }
+                __syncthreads();
+            }
+        };
+
+        if (blockIdx.x == 0 && warp == 0) {
+            bool ok = true;
+            if (lane < nctx_active) ok = gin_wait_ctx(lane, 0, gin_cum[lane] + 1);
+            if (!__all_sync(0xffffffffu, ok) && lane == 0) atomicExch(ctr + kCtrErr, kErrDispatchWait);
+            if (lane == 0) {
+                __threadfence();
+                st_flag(ctr + a.ctr_row_done + kGinOffInRdy, epoch);
+            }
+        }
+        if (a.Town >= 16) {
+            if (int(gridDim.x) > 1)
+                push_token_range(0, a.Town, 1, int(gridDim.x) - 1);
+            else
+                push_token_range(0, a.Town, 0, 1);
+        }
+
+        if (threadIdx.x == 0) {
+            if (!wait_ge(ctr + a.ctr_row_done + kGinOffInRdy, epoch, false) || *reinterpret_cast<volatile int *>(ctr + kCtrErr))
+                s_ok = 0;
+        }
+        __syncthreads();
+        st_[14] = gtime();
+        if (!s_ok) goto exit_kernel;
+
+        if (int(blockIdx.x) == route_cta) {
+            for (int u = a.Town * TOPK + threadIdx.x; u < a.T * TOPK; u += blockDim.x) {
+                const int e = tok_e(u);
+                if (e >= 0) atomicAdd(&m.cnt[e / EL][e % EL], 1);
+            }
+            __syncthreads();
+            const int rhalf = (epoch & 1) * W * EL;
+            for (int u = threadIdx.x; u < W * EL; u += blockDim.x) {
+                const int d = u / EL;
+                if (H20V2_RTAG && (NT == 1 ? !WideCounts : TCAP <= 65535))
+                    st_flag(a.peers.route[d] + rhalf + a.rank * EL + u % EL, int((uint32_t(epoch) << 16) | uint32_t(m.cnt[d][u % EL])));
+                else
+                    a.peers.route[d][rhalf + a.rank * EL + u % EL] = m.cnt[d][u % EL];
+            }
+            if (!(H20V2_RTAG && (NT == 1 ? !WideCounts : TCAP <= 65535))) {
+                __threadfence_system();
+                __syncthreads();
+                if (int(threadIdx.x) < W) st_flag(a.peers.route_flag[threadIdx.x] + a.rank, epoch);
+            }
+            __syncthreads();
+        }
+
+        push_token_range(a.Town >= 16 ? a.Town : 0, a.T, 0, int(gridDim.x));
+
+        if (did_push) __threadfence_system();
+        __syncthreads();
+        st_[1] = gtime();
+        if (threadIdx.x == 0) s_item = (atomicAdd(ctr + kCtrDispatch, 1) == int(gridDim.x) - 1);
+        __syncthreads();
+        if (s_item) {
+            for (int e = threadIdx.x; e < W * EL; e += blockDim.x) slot_ctr[e] = 0;
+            __threadfence();
+        }
+        __syncthreads();
+        if (s_item && int(threadIdx.x) < W) st_flag(a.peers.recv_flag[threadIdx.x] + a.rank, epoch);
+        __syncthreads();
+    }
+#else
     // ---------------- routing counts first (tiny): every rank learns its experts' load before the rows land
     const int ndisp = min(a.T + 1, int(gridDim.x));
     if (blockIdx.x == ndisp - 1) {
@@ -678,7 +1126,7 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
         }
     }
 
-    // ---------------- dispatch: one CTA per token, every thread pushes 16 B pieces of the row to all TOPK copies
+    // ---------------- dispatch: exact main path for NT <= 2 (zero register overhead), O(1) slot for NT >= 3
     {
         __shared__ int s_rowk[kTopkMax], s_dstk[kTopkMax];
         const int RX = pool_rx(H), nq = RX / 16 - 1;  // data + scales; the last 16 B: meta
@@ -686,9 +1134,13 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
             if (warp < TOPK) {
                 const int e = tok_e(t * TOPK + warp);
                 int slot = 0;
-                for (int u = lane; u < t * TOPK; u += 32) slot += (tok_e(u) == e);
+                if constexpr (NT >= 3) {
+                    if (lane == 0 && e >= 0) slot = atomicAdd(ctr + a.ctr_row_done + e, 1);
+                } else {
+                    for (int u = lane; u < t * TOPK; u += 32) slot += (tok_e(u) == e);
 #pragma unroll
-                for (int o = 16; o; o >>= 1) slot += __shfl_xor_sync(0xffffffffu, slot, o);
+                    for (int o = 16; o; o >>= 1) slot += __shfl_xor_sync(0xffffffffu, slot, o);
+                }
                 if (lane == 0) {
                     if (e < 0) {
                         s_rowk[warp] = -1;
@@ -708,10 +1160,14 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
 #if H20V2_QOQ
             __shared__ __align__(16) int s_xsum[kMaxKb];
             __shared__ float s_amax[kThreads / 32];
-            for (int u = threadIdx.x; u < H / 128; u += blockDim.x) s_xsum[u] = 0;
+            if constexpr (NT <= 2) {
+                for (int u = threadIdx.x; u < H / 128; u += blockDim.x) s_xsum[u] = 0;
+            }
             const int one = 0x01010101;
             if (a.xb) {
-                // bf16 row -> per token int8 (scale amax / 127) into the idle weight ring: x [H] | scales [H / 128]
+                if constexpr (NT >= 3) {
+                    for (int u = threadIdx.x; u < H / 128; u += blockDim.x) s_xsum[u] = 0;
+                }
                 const uint4 *xb4 = reinterpret_cast<const uint4 *>(a.xb + size_t(t) * H);
                 float am = 0.f;
                 for (int q = threadIdx.x; q < H / 16; q += blockDim.x)
@@ -760,11 +1216,24 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
                 for (int u = threadIdx.x; u < H / 128; u += blockDim.x) xsf[u] = sf;
                 xs4 = xq4;
                 ss4 = reinterpret_cast<const uint4 *>(xsf);
-            } else {
+            } else if constexpr (NT <= 2) {
                 __syncthreads();
                 for (int q = threadIdx.x; q < H / 16; q += blockDim.x) {
                     const uint4 v = __ldg(xs4 + q);
                     atomicAdd(s_xsum + q / 8, __dp4a(int(v.x), one, __dp4a(int(v.y), one, __dp4a(int(v.z), one, __dp4a(int(v.w), one, 0)))));
+                }
+            } else {
+                for (int q0 = 0; q0 < H / 16; q0 += int(blockDim.x)) {
+                    const int q = q0 + int(threadIdx.x);
+                    int psum = 0;
+                    if (q < H / 16) {
+                        const uint4 v = __ldg(xs4 + q);
+                        psum = __dp4a(int(v.x), one, __dp4a(int(v.y), one, __dp4a(int(v.z), one, __dp4a(int(v.w), one, 0))));
+                    }
+                    psum += __shfl_xor_sync(0xffffffffu, psum, 1);
+                    psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+                    psum += __shfl_xor_sync(0xffffffffu, psum, 4);
+                    if (q < H / 16 && (lane & 7) == 0) s_xsum[q >> 3] = psum;
                 }
             }
             __syncthreads();
@@ -785,17 +1254,25 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
             }
             __syncthreads();
         }
+        if (!H20V2_NOFENCE || int(blockIdx.x) < a.T) __threadfence_system();
+        __syncthreads();
+        st_[1] = gtime();
+        if (threadIdx.x == 0) s_item = (atomicAdd(ctr + kCtrDispatch, 1) == int(gridDim.x) - 1);
+        __syncthreads();
+        if constexpr (NT >= 3) {
+            if (s_item) {
+                for (int e = threadIdx.x; e < W * EL; e += blockDim.x) ctr[a.ctr_row_done + e] = 0;
+                __threadfence();
+            }
+            __syncthreads();
+        }
+        if (s_item && int(threadIdx.x) < W) st_flag(a.peers.recv_flag[threadIdx.x] + a.rank, epoch);
+        __syncthreads();
     }
-    if (!H20V2_NOFENCE || H20V2_GIN || int(blockIdx.x) < a.T) __threadfence_system();
-    __syncthreads();
-    st_[1] = gtime();
-    if (threadIdx.x == 0) s_item = (atomicAdd(ctr + kCtrDispatch, 1) == int(gridDim.x) - 1);
-    __syncthreads();
-    if (s_item && int(threadIdx.x) < W) st_flag(a.peers.recv_flag[threadIdx.x] + a.rank, epoch);
-    __syncthreads();
+#endif
+    }
 
     // ---------------- per-expert map from the exchanged counts
-    const bool poller = blockIdx.x == gridDim.x - 1;
     if (H20V2_RTAG && (NT == 1 ? !WideCounts : TCAP <= 65535)) {  // every count once it carries this epoch
         const volatile uint32_t *rt = reinterpret_cast<const volatile uint32_t *>(a.peers.route[a.rank] + (epoch & 1) * W * EL);
         const uint64_t t0 = gtime();
@@ -803,7 +1280,7 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
             uint32_t v;
             while (((v = rt[u]) >> 16) != (uint32_t(epoch) & 0xffffu))
                 if (gtime() - t0 > kSpinNs) {
-                    atomicExch(ctr + kCtrErr, kErrRouteWait);
+                    atomicExch(a.ctr + kCtrErr, kErrRouteWait);
                     s_ok = 0;
                     break;
                 }
@@ -812,8 +1289,8 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
         __syncthreads();
         if (!s_ok) goto exit_kernel;
     } else {
-        if (!wait_peers(a.peers.route_flag[a.rank], W, epoch, ctr + kCtrFlag, poller)) {
-            atomicExch(ctr + kCtrErr, kErrRouteWait);
+        if (!wait_peers(a.peers.route_flag[a.rank], W, epoch, a.ctr + kCtrFlag, blockIdx.x == gridDim.x - 1)) {
+            atomicExch(a.ctr + kCtrErr, kErrRouteWait);
             s_ok = 0;
         }
         __syncthreads();
@@ -862,6 +1339,7 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
     __syncthreads();
     st_[10] = gtime();
     {
+        int *ctr = a.ctr;
         const int nblk1 = 2 * I / kRowsPerItem, nblk2 = H / kRowsPerItem;
         const int ntiles = m.tiles_prefix[EL];
         const int n1 = ntiles * nblk1, n2 = ntiles * nblk2;
@@ -910,7 +1388,7 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
                             b_ready = true;
                         }
                         for (int sub = 0; sub < NT; ++sub)
-                            tma_2d(dst + kBlkBytes + sub * 1024, tm, kb * 128, row0 + sub * kTile, s_full + d);
+                            tma_2d(dst + kWBlk + sub * 1024, tm, kb * 128, row0 + sub * kTile, s_full + d);
                     }
                     item = int(gridDim.x) + atomicAdd(ctr + kCtrQueue, 1);
                 }
@@ -920,8 +1398,8 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
             // ---------------- epilogue warp: L1 -> FP8 FC2 input + scale, L2 -> partials pushed to the source ranks
             int l2_items = 0;
             for (int n = 0;; ++n) {
-                const int es = n & 1;
-                bar_wait(s_efull + es, (n >> 1) & 1);
+                const int es = kEbufSlots == 2 ? (n & 1) : 0;
+                bar_wait(s_efull + es, (kEbufSlots == 2 ? (n >> 1) : n) & 1);
                 const int4 it = s_eitem[es];
                 if (it.x < 0) break;
                 const int el = it.x, tile = it.y, rb = it.z & 0xffff, ntok = it.w;
@@ -984,18 +1462,20 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
                 if (lane == 0) bar_arrive(s_eempty + es);
             }
             // this CTA's partials, then its FC2 count; the CTA that completes n2 tells every source rank
-            __threadfence_system();
-            __syncwarp();
-            int done = 0;
-            if (lane == 0) {
-                const int old = atomicAdd(ctr + kCtrL2Done, l2_items);
-                done = old < n2 && old + l2_items >= n2;
+            if (l2_items > 0) {
+                __threadfence_system();
+                __syncwarp();
+                int done = 0;
+                if (lane == 0) {
+                    const int old = atomicAdd(ctr + kCtrL2Done, l2_items);
+                    done = old < n2 && old + l2_items >= n2;
+                }
+                done = __shfl_sync(0xffffffffu, done, 0);
+                if (done && lane < W) st_flag(a.peers.comb_flag[lane] + a.rank, epoch);
             }
-            done = __shfl_sync(0xffffffffu, done, 0);
-            if (done && lane < W) st_flag(a.peers.comb_flag[lane] + a.rank, epoch);
         } else {
             // ---------------- wait for every source rank's rows (the producer streams weights meanwhile)
-            if (!wait_peers(a.peers.recv_flag[a.rank], W, epoch, ctr + kCtrFlag + 1, poller)) {
+            if (!wait_peers(a.peers.recv_flag[a.rank], W, epoch, ctr + kCtrFlag + 1, blockIdx.x == gridDim.x - 1)) {
                 atomicExch(ctr + kCtrErr, kErrDispatchWait);
                 s_ok = 0;
             }
@@ -1010,22 +1490,44 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
                 for (int t = blockIdx.x; t < ntiles; t += gridDim.x) {
                     const int el = find_expert(m.tiles_prefix, EL, t);
                     const int j0 = (t - m.tiles_prefix[el]) * kT, nrow = min(kT, m.ne[el] - j0);
-                    for (int u = threadIdx.x; u < nrow * nq; u += kMathThreads) {
-                        const int jr = u / nq, qq = u % nq, j = j0 + jr;
-                        int w, i;
-                        token_src(m, el, j, W, w, i);
-                        const uint4 v = *reinterpret_cast<const uint4 *>(pool + ((size_t(el) * W + w) * TCAP + i) * RX + qq * 16);
-                        const size_t dr = size_t(el) * TOKE + j;
-                        if (qq < H / 16)
-                            reinterpret_cast<uint4 *>(a.xd + dr * H)[qq] = v;
-                        else if (qq < (H20V2_QOQ ? H / 16 + H / 512 : nq - 1))
-                            reinterpret_cast<uint4 *>(a.xsd + dr * (H / 128))[qq - H / 16] = v;
+                    if constexpr (NT <= 2) {
+                        for (int u = threadIdx.x; u < nrow * nq; u += kMathThreads) {
+                            const int jr = u / nq, qq = u % nq, j = j0 + jr;
+                            int w, i;
+                            token_src(m, el, j, W, w, i);
+                            const uint4 v = *reinterpret_cast<const uint4 *>(pool + ((size_t(el) * W + w) * TCAP + i) * RX + qq * 16);
+                            const size_t dr = size_t(el) * TOKE + j;
+                            if (qq < H / 16)
+                                reinterpret_cast<uint4 *>(a.xd + dr * H)[qq] = v;
+                            else if (qq < (H20V2_QOQ ? H / 16 + H / 512 : nq - 1))
+                                reinterpret_cast<uint4 *>(a.xsd + dr * (H / 128))[qq - H / 16] = v;
 #if H20V2_QOQ
-                        else if (qq < nq - 1)
-                            reinterpret_cast<uint4 *>(a.xsumd + dr * (H / 128))[qq - H / 16 - H / 512] = v;
+                            else if (qq < nq - 1)
+                                reinterpret_cast<uint4 *>(a.xsumd + dr * (H / 128))[qq - H / 16 - H / 512] = v;
 #endif
-                        else
-                            a.tinfo[dr] = make_int4(w, int(v.x), int(v.y), 0);
+                            else
+                                a.tinfo[dr] = make_int4(w, int(v.x), int(v.y), 0);
+                        }
+                    } else {
+                        for (int jr = warp; jr < nrow; jr += kWarps) {
+                            const int j = j0 + jr;
+                            int w, i;
+                            token_src(m, el, j, W, w, i);
+                            const uint8_t *src = pool + ((size_t(el) * W + w) * TCAP + i) * RX;
+                            const size_t dr = size_t(el) * TOKE + j;
+                            for (int qq = lane; qq < H / 16; qq += 32)
+                                reinterpret_cast<uint4 *>(a.xd + dr * H)[qq] = *reinterpret_cast<const uint4 *>(src + qq * 16);
+                            for (int qq = lane; qq < H / 128; qq += 32)
+                                (a.xsd + dr * (H / 128))[qq] = reinterpret_cast<const float *>(src + H)[qq];
+#if H20V2_QOQ
+                            for (int qq = lane; qq < H / 128; qq += 32)
+                                (a.xsumd + dr * (H / 128))[qq] = reinterpret_cast<const int *>(src + H + H / 32)[qq];
+#endif
+                            if (lane == 0) {
+                                const uint4 mv = *reinterpret_cast<const uint4 *>(src + RX - 16);
+                                a.tinfo[dr] = make_int4(w, int(mv.x), int(mv.y), 0);
+                            }
+                        }
                     }
                     asm volatile("fence.proxy.async.global;" ::: "memory");
                     __threadfence();
@@ -1041,9 +1543,11 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
                 __syncwarp();
                 if (lane == 0) bar_arrive(s_mempty + q);
                 if (item >= n1 + n2) break;
+#if H20V2_STAMPS
                 st_[7] += 1;
                 unsigned long long ts = gtime();
                 if (!st_[12]) st_[12] = ts;
+#endif
                 bool l1;
                 int tile_g, rb;
                 item_decode(item, ntiles, nblk1, nblk2, m.lag, l1, tile_g, rb);
@@ -1058,20 +1562,23 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
                                                ((m.ne[el] + kT - 1) / kT) * nblk1, false)))
                     atomicExch(ctr + kCtrErr, kErrL1Wait);
                 math_sync();
-                // token info for the epilogue warp and this lane's two top-k weights (L1), loaded before the GEMM
-                const int4 info = int(threadIdx.x) < kT ? a.tinfo[row0 + threadIdx.x] : make_int4(0, 0, 0, 0);
-
+                // Preload token info before item_gemm for NT <= 6 so its HBM/L2 latency overlaps WGMMA
+                const int4 pre_info = (NT <= 6 && int(threadIdx.x) < kT) ? a.tinfo[row0 + threadIdx.x] : make_int4(0, 0, 0, 0);
                 const float early_wk0 = NT == 1 && H20V2_SMALL_PIPE && l1 ? __int_as_float(a.tinfo[row0 + 2 * c].z) : 0.f;
                 const float early_wk1 = NT == 1 && H20V2_SMALL_PIPE && l1 ? __int_as_float(a.tinfo[row0 + 2 * c + 1].z) : 0.f;
+#if H20V2_STAMPS
                 { const unsigned long long t2 = gtime(); st_[6] += t2 - ts; ts = t2; }
+#endif
                 const float *xs = l1 ? a.xsd + size_t(row0) * (H / 128) : a.inter_s + size_t(row0) * (I / 128);
                 const int *xq = l1 ? a.xsumd + size_t(row0) * (H / 128) : a.inter_sum + size_t(row0) * (I / 128);
                 float acc[NT][2][4];
                 item_gemm<NT, Compact>(acc, KB, ring, s_full, s_empty, st, xs, xq, s_lut, warp, lane);
+#if H20V2_STAMPS
                 { const unsigned long long t2 = gtime(); st_[9] += t2 - ts; ts = t2; }
-                // hand off to the epilogue warp (slot n & 1, free once it finished item n - 2)
-                const int es = n & 1;
-                if (n >= 2) bar_wait(s_eempty + es, ((n >> 1) - 1) & 1);
+#endif
+                // hand off to the epilogue warp
+                const int es = kEbufSlots == 2 ? (n & 1) : 0;
+                if (n >= kEbufSlots) bar_wait(s_eempty + es, ((kEbufSlots == 2 ? (n >> 1) : n) - 1) & 1);
 #pragma unroll
                 for (int sub = 0; sub < NT; ++sub) {
                     const float wk0 = NT == 1 && H20V2_SMALL_PIPE ? early_wk0 : l1 ? __int_as_float(a.tinfo[row0 + sub * kTile + 2 * c].z) : 0.f;
@@ -1111,15 +1618,22 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
                     }
                 }
                 }
-                if (int(threadIdx.x) < kT) s_einfo[es][threadIdx.x] = info;
+                if (int(threadIdx.x) < kT) {
+                    if constexpr (NT <= 6)
+                        s_einfo[es][threadIdx.x] = pre_info;
+                    else
+                        s_einfo[es][threadIdx.x] = a.tinfo[row0 + threadIdx.x];
+                }
                 math_sync();
                 if (threadIdx.x == 0) {
                     s_eitem[es] = make_int4(el, tile, rb | (l1 ? 1 << 16 : 0), ntok);
                     bar_arrive(s_efull + es);
                 }
                 ++nitems;
+#if H20V2_STAMPS
                 st_[13] = gtime();
                 st_[11] += st_[13] - ts;
+#endif
 #if H20V2_STAMPS && !H20V2_GIN
                 if (nitems == 1) {  // EP8 trace: 14 first item end, 15 smid | first item << 8 | second item << 32
                     uint32_t smid;
@@ -1131,8 +1645,8 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
 #endif
             }
             if (threadIdx.x == 0) {  // no more items for the epilogue warp
-                const int es = nitems & 1;
-                if (nitems >= 2) bar_wait(s_eempty + es, ((nitems >> 1) - 1) & 1);
+                const int es = kEbufSlots == 2 ? (nitems & 1) : 0;
+                if (nitems >= kEbufSlots) bar_wait(s_eempty + es, ((kEbufSlots == 2 ? (nitems >> 1) : nitems) - 1) & 1);
                 s_eitem[es] = make_int4(-1, 0, 0, 0);
                 bar_arrive(s_efull + es);
             }
@@ -1142,79 +1656,138 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
     }
 
     // ---------------- combine: out[t] = sum_k partial[t][k] (the top-k weight is folded into FC1)
-    if (!wait_peers(a.peers.comb_flag[a.rank], W, epoch, ctr + kCtrFlag + 2, poller)) {
+    {
+    int *ctr = a.ctr;
+    if (!wait_peers(a.peers.comb_flag[a.rank], W, epoch, ctr + kCtrFlag + 2, blockIdx.x == gridDim.x - 1)) {
         atomicExch(ctr + kCtrErr, kErrCombineWait);
         s_ok = 0;
     }
     __syncthreads();
     st_[4] = gtime();
 #if H20V2_GIN_DEVICE
-    if (s_ok) {
-        // warp per (row, 256-column chunk), the peer's rows first: sum -> y_send, the row's last chunk puts the row back
-        // to the peer (signal 1 + row); then the own rows: sum + the peer's partial (after its signal) -> y
+    if (s_ok && a.Town > 0) {
+        const int RB = (H + H / 32 + TOPK * 12 + 15) & ~15;
+        const uint64_t in_recv = uint64_t(a.gin.max_own) * RB;
+        const uint64_t y_send = 2ull * a.gin.max_own * RB, y_recv = y_send + uint64_t(a.gin.max_own) * H * 2;
+        const int nctx_active = a.Town >= 16 ? min(min(int(a.gin.num_contexts), kMaxGinCtx), a.Town) : 1;
+        unsigned long long *gin_cum = reinterpret_cast<unsigned long long *>(ctr + a.ctr_row_done + kGinOffCum);
+        const uint8_t *peer_rows = a.gin.base + in_recv;
+        const auto tok_e = [&](int u) -> int {
+            const int t = u / TOPK;
+            const long long e = t < a.Town ? a.topk_ids[u]
+                                           : ld_cg_i64(reinterpret_cast<const long long *>(peer_rows + size_t(t - a.Town) * RB + H + H / 32) + u % TOPK);
+            const long long first = (long long)a.gin.node * EL * W;
+            return (e >= first && e < first + EL * W) ? int(e - first) : -1;
+        };
+        const auto gin_put_ctx = [&](int ctx, uint64_t dst, uint64_t src, uint64_t bytes, uint32_t sig) {
+            if constexpr (NT <= 3)
+                gin_put_inline(a.gin.comm, a.gin.win, a.gin.node, ctx, dst, src, bytes, sig);
+            else
+                gin_put_call(a.gin.comm, a.gin.win, a.gin.node, ctx, dst, src, bytes, sig);
+        };
+        const auto gin_wait_ctx = [&](int ctx, uint32_t sig, uint64_t target) -> bool {
+            if constexpr (NT <= 3)
+                return gin_wait_inline(a.gin.comm, ctx, sig, target);
+            else
+                return gin_wait_call(a.gin.comm, ctx, sig, target);
+        };
+        // Unified multi-QP bulk combine:
+        // unit < Town*nch reduces peer rows -> 1 bulk GIN put per slice;
+        // unit >= Town*nch reduces own rows simultaneously on disjoint warps (for T <= 48) or right behind peer rows!
         const __nv_bfloat16 *comb = a.peers.comb[a.rank];
-        const int nch = H / 256;
+        const int nch = H / 256, half_u = a.Town * nch;
         const int gw = int(blockIdx.x * (blockDim.x / 32) + warp), nw = int(gridDim.x * (blockDim.x / 32));
-        for (int unit = gw; unit < a.T * nch; unit += nw) {
-            const int r = unit / nch, h8 = (unit % nch) * 256 + lane * 8;
-            const int t = r < a.Town ? a.Town + r : r - a.Town;
-            const bool peer = t >= a.Town;
-            // the row's slots on this node (a peer row's ids sit in the NIC receive region)
-            const unsigned kmask = __ballot_sync(0xffffffffu, lane < TOPK && tok_e(t * TOPK + lane) >= 0);
-            uint4 v[kTopkMax];
-#pragma unroll
-            for (int k = 0; k < kTopkMax; ++k)
-                if (kmask >> k & 1u) v[k] = *reinterpret_cast<const uint4 *>(comb + (size_t(t) * TOPK + k) * H + h8);
-            float s[8] = {};
-#pragma unroll
-            for (int k = 0; k < kTopkMax; ++k) {
-                if (!(kmask >> k & 1u)) continue;
-                const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&v[k]);
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const float2 f = __bfloat1622float2(b2[q]);
-                    s[2 * q] += f.x, s[2 * q + 1] += f.y;
-                }
+        if (!SmallGin && gw == 0) {
+            if (lane < nctx_active) {
+                const unsigned long long w0 = gtime();
+                const bool ok = gin_wait_ctx(lane, 1, gin_cum[lane] + 1);
+                if (!ok) atomicExch(ctr + kCtrErr, kErrCombineWait);
+                __threadfence();
+                st_flag(ctr + a.ctr_row_done + kGinOffOutRdy + lane, epoch);
+                if (H20V2_STAMPS) atomicAdd(&s_wait_ns, gtime() - w0);
             }
-            if (!peer) {  // + the peer's partial of this own row
-                if (lane == 0) {
-                    const unsigned long long w0 = gtime();
-                    if (!gin_wait(1 + t)) atomicExch(ctr + kCtrErr, kErrCombineWait);
-                    atomicAdd(&s_wait_ns, gtime() - w0);
-                }
-                __syncwarp();
-                const uint4 u = __ldcv(reinterpret_cast<const uint4 *>(a.gin.base + y_recv + (size_t(t) * H + h8) * 2));
-                const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&u);
+        } else {
+            const int nwork = SmallGin ? nw : (nw - 1), wid = SmallGin ? gw : (gw - 1);
+            for (int unit = wid; unit < 2 * half_u; unit += nwork) {
+                const bool peer = unit < half_u;
+                const int u2 = peer ? unit : unit - half_u;
+                const int r = u2 / nch, h8 = (u2 % nch) * 256 + lane * 8;
+                const int t = peer ? a.Town + r : r;
+                const unsigned kmask = __ballot_sync(0xffffffffu, lane < TOPK && tok_e(t * TOPK + lane) >= 0);
+                uint4 v[kTopkMax];
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const float2 f = __bfloat1622float2(b2[q]);
-                    s[2 * q] += f.x, s[2 * q + 1] += f.y;
-                }
-            }
-            uint32_t pk[4];
+                for (int k = 0; k < kTopkMax; ++k)
+                    if (kmask >> k & 1u) v[k] = *reinterpret_cast<const uint4 *>(comb + (size_t(t) * TOPK + k) * H + h8);
+                float s[8] = {};
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const __nv_bfloat162 b2 = __floats2bfloat162_rn(s[2 * q], s[2 * q + 1]);
-                pk[q] = *reinterpret_cast<const uint32_t *>(&b2);
-            }
-            uint4 *dst = peer ? reinterpret_cast<uint4 *>(a.gin.base + y_send + (size_t(t - a.Town) * H + h8) * 2)
-                              : reinterpret_cast<uint4 *>(a.out + size_t(t) * H + h8);
-            *dst = make_uint4(pk[0], pk[1], pk[2], pk[3]);
-            if (peer) {
-                __syncwarp();
-                if (lane == 0) {
-                    __threadfence_system();
-                    int *done = ctr + a.ctr_row_done + (t - a.Town);
-                    if (atomicAdd(done, 1) == nch - 1) {
-                        *done = 0;
-                        __threadfence_system();
-                        const uint64_t off = uint64_t(t - a.Town) * H * 2;
-                        gin_put(y_recv + off, y_send + off, uint64_t(H) * 2, 1 + (t - a.Town));
-                        atomicMax(&s_put_t, gtime());
+                for (int k = 0; k < kTopkMax; ++k) {
+                    if (!(kmask >> k & 1u)) continue;
+                    const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&v[k]);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float2 f = __bfloat1622float2(b2[q]);
+                        s[2 * q] += f.x, s[2 * q + 1] += f.y;
                     }
                 }
+                if (peer) {
+                    uint32_t pk[4];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(s[2 * q], s[2 * q + 1]);
+                        pk[q] = *reinterpret_cast<const uint32_t *>(&b2);
+                    }
+                    *reinterpret_cast<uint4 *>(a.gin.base + y_send + (size_t(r) * H + h8) * 2) =
+                        make_uint4(pk[0], pk[1], pk[2], pk[3]);
+                    __syncwarp();
+                    if (lane == 0) {
+                        int sc = 0;
+                        if constexpr (!SmallGin) {
+                            while (sc + 1 < nctx_active && r >= (sc + 1) * a.Town / nctx_active) ++sc;
+                        }
+                        const int r0 = SmallGin ? 0 : sc * a.Town / nctx_active;
+                        const int r1 = SmallGin ? a.Town : (sc + 1) * a.Town / nctx_active;
+                        const int need = (r1 - r0) * nch;
+                        __threadfence();
+                        int *done = ctr + a.ctr_row_done + kGinOffOutSend + sc;
+                        if (atomicAdd(done, 1) == need - 1) {
+                            *done = 0;
+                            __threadfence_system();
+                            const uint64_t off = uint64_t(r0) * H * 2;
+                            gin_put_ctx(sc, y_recv + off, y_send + off, uint64_t(r1 - r0) * H * 2, 1);
+                            if (H20V2_STAMPS) atomicMax(&s_put_t, gtime());
+                        }
+                    }
+                    __syncwarp();
+                } else {
+                    if (lane == 0) {
+                        if constexpr (SmallGin) {
+                            if (!gin_wait_ctx(0, 1, gin_cum[0] + 1)) atomicExch(ctr + kCtrErr, kErrCombineWait);
+                        } else {
+                            int sc = 0;
+                            while (sc + 1 < nctx_active && r >= (sc + 1) * a.Town / nctx_active) ++sc;
+                            const unsigned long long w0 = H20V2_STAMPS ? gtime() : 0;
+                            if (!wait_ge(ctr + a.ctr_row_done + kGinOffOutRdy + sc, epoch, false))
+                                atomicExch(ctr + kCtrErr, kErrCombineWait);
+                            if (H20V2_STAMPS) atomicAdd(&s_wait_ns, gtime() - w0);
+                        }
+                    }
+                    __syncwarp();
+                    const uint4 u = ld_cg_u4(a.gin.base + y_recv + (size_t(r) * H + h8) * 2);
+                    const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&u);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float2 f = __bfloat1622float2(b2[q]);
+                        s[2 * q] += f.x, s[2 * q + 1] += f.y;
+                    }
+                    uint32_t pk[4];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const __nv_bfloat162 b2o = __floats2bfloat162_rn(s[2 * q], s[2 * q + 1]);
+                        pk[q] = *reinterpret_cast<const uint32_t *>(&b2o);
+                    }
+                    *reinterpret_cast<uint4 *>(a.out + size_t(r) * H + h8) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+                }
             }
-            __syncwarp();
         }
     }
 #else
@@ -1251,6 +1824,7 @@ __global__ void __launch_bounds__(kThreads, NT == 4 ? 1 : H20V2_CPS)
         }
     }
 #endif
+    }
 
 exit_kernel:
     __syncthreads();
@@ -1262,9 +1836,17 @@ exit_kernel:
     if (H20V2_STAMPS && a.stamps && threadIdx.x == 0)
         for (int u = 0; u < 16; ++u) a.stamps[blockIdx.x * 16 + u] = st_[u];
     if (threadIdx.x == 0) {
+        int *ctr = a.ctr;
         __threadfence();
         const int done = atomicAdd(ctr + kCtrExit, 1);
         if (done == int(gridDim.x) - 1) {  // last CTA out: advance the epoch, reset the per-call counters
+#if H20V2_GIN_DEVICE
+            if (*reinterpret_cast<volatile int *>(ctr + kCtrErr) == 0 && a.Town > 0) {
+                const int nctx_active = a.Town >= 16 ? min(min(int(a.gin.num_contexts), kMaxGinCtx), a.Town) : 1;
+                unsigned long long *gin_cum = reinterpret_cast<unsigned long long *>(ctr + a.ctr_row_done + kGinOffCum);
+                for (int x = 0; x < nctx_active; ++x) gin_cum[x] += 1;
+            }
+#endif
             ctr[kCtrEpoch] = epoch;
             ctr[kCtrDispatch] = 0;
             ctr[kCtrQueue] = 0;
@@ -1294,6 +1876,7 @@ struct State : Workspace {
     void *peer_base[kMaxWorld] = {};
     int *ctr = nullptr;
     int grid[2][kMaxNt + 1] = {};
+    int grid_small_gin[2] = {};
     int last_grid = 0;
     // Tiny default n8 inputs retain main's compact allocation and TMA dimensions.
     // The optional wide workspace keeps explicit n16/n32 overrides graph-safe.
@@ -1301,7 +1884,6 @@ struct State : Workspace {
 } g;
 }  // namespace
 
-static int dyn_smem(int nt) { return (nt == 1 ? H20V2_STAGES : 3) * (kBlkBytes + nt * 1024); }
 // [rows][cols] E4M3, box = 8 rows x 128 B, 128B swizzle (the wgmma B operand of one K128 block)
 static CUtensorMap make_rows_map(void *base, int rows, int cols) {
     static PFN_cuTensorMapEncodeTiled_v12000 enc = nullptr;
@@ -1333,11 +1915,12 @@ static void allocate_workspace(Workspace &w, size_t rows, int H, int I) {
     w.tm_inter = make_rows_map(w.inter, int(rows), int(I));
 }
 
-template <int NT, bool Compact, bool WideCounts = false>
+template <int NT, bool Compact, bool WideCounts = false, bool SmallGin = false>
 static int grid_for(int sms) {
-    CHECK_CUDA(cudaFuncSetAttribute(h20_v2_mega_moe_kernel<NT, Compact, WideCounts>, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_smem(NT)));
+    const int dsmem = dyn_smem_for(NT, Compact);
+    CHECK_CUDA(cudaFuncSetAttribute(h20_v2_mega_moe_kernel<NT, Compact, WideCounts, SmallGin>, cudaFuncAttributeMaxDynamicSharedMemorySize, dsmem));
     int occ = 0;
-    CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, h20_v2_mega_moe_kernel<NT, Compact, WideCounts>, kThreads, dyn_smem(NT)));
+    CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, h20_v2_mega_moe_kernel<NT, Compact, WideCounts, SmallGin>, kThreads, dsmem));
     TORCH_CHECK(occ >= 1, "h20_v2: no resident CTA");
     return occ * sms;
 }
@@ -1346,7 +1929,13 @@ static void init_grids(int sms) {
     int *grid = g.grid[Compact];
     grid[1] = g.TCAP <= 65535 ? grid_for<1, Compact>(sms) : grid_for<1, Compact, true>(sms);
     grid[2] = grid_for<2, Compact>(sms);
+    grid[3] = grid_for<3, Compact>(sms);
     grid[4] = grid_for<4, Compact>(sms);
+    grid[5] = grid_for<5, Compact>(sms);
+    grid[6] = grid_for<6, Compact>(sms);
+    grid[7] = grid_for<7, Compact>(sms);
+    grid[8] = grid_for<8, Compact>(sms);
+    if (H20V2_GIN) g.grid_small_gin[Compact] = grid_for<1, Compact, false, true>(sms);
 }
 static size_t align_up(size_t v) { return (v + 255) & ~size_t(255); }
 
@@ -1360,25 +1949,26 @@ torch::Tensor init(int64_t rank, int64_t world, int64_t EL, int64_t TCAP, int64_
     TCAP = (TCAP + capacity_alignment - 1) / capacity_alignment * capacity_alignment;
     // Every source token can visit at most TOPK local experts. Round each expert's last tile up.
     const int64_t tiles = EL + world * TCAP * TOPK / kTile;
-    TORCH_CHECK(tiles < INT_MAX - kCtrTileX - TCAP && world * TCAP < INT_MAX / EL - 32,
+    const int64_t gin_extra = H20V2_GIN ? (kGinOffSlot + world * EL + 2) : (world * EL + 2);
+    TORCH_CHECK(tiles < INT_MAX - kCtrTileX - gin_extra && world * TCAP < INT_MAX / EL - 64,
                 "workspace indices exceed int32 range");
     g.tile_capacity = int(tiles);
-    g.ctr_row_done = kCtrTileX + g.tile_capacity;
-    g.ctr_ints = g.ctr_row_done + int(TCAP);
-    g.tokens_per_expert = int((world * TCAP + 31) / 32 * 32);
+    g.ctr_row_done = (kCtrTileX + g.tile_capacity + 1) & ~1;
+    g.ctr_ints = g.ctr_row_done + int(gin_extra);
+    g.tokens_per_expert = int((world * TCAP + 63) / 64 * 64);
     TORCH_CHECK(H > 0 && I > 0 && H <= kMaxKb * 128 && I <= kMaxKb * 128 &&
                 H % kRowsPerItem == 0 && (2 * I) % kRowsPerItem == 0 && H / 128 <= kMaxKb && I / 128 <= kMaxKb,
                 "unsupported hidden / intermediate size");
     g.rank = int(rank), g.world = int(world), g.EL = int(EL), g.TCAP = int(TCAP), g.H = int(H), g.I = int(I),
     g.TOPK = int(TOPK);
-    const bool tiny_capacity = world * TCAP < 32;
+    const bool tiny_capacity = world * TCAP < 64;
     const size_t rows = size_t(EL) * (tiny_capacity ? world * TCAP : g.tokens_per_expert);
     size_t o = 0;
     g.off_pool = o; o = align_up(o + size_t(EL) * world * TCAP * pool_rx(int(H)));
     g.off_rflag = o; o = align_up(o + size_t(world) * 4);
     g.off_comb = o; o = align_up(o + size_t(TCAP) * TOPK * H * 2);
     g.off_cflag = o; o = align_up(o + size_t(world) * 4);
-    g.off_route = o; o = align_up(o + 2 * size_t(world) * EL * 4);
+    g.off_route = o; o = align_up(o + 2 * size_t(world) * EL * 4 + 2 * size_t(world) * 8);
     g.off_rtflag = o; o = align_up(o + size_t(world) * 4);
     g.total = o;
     CHECK_CUDA(cudaMalloc(&g.local_alloc, g.total));
@@ -1415,7 +2005,7 @@ void open_peers(std::vector<torch::Tensor> handles) {
 
 std::vector<int64_t> grid_sizes(bool compact) {
     const int *grid = g.grid[compact];
-    return {grid[1], grid[2], grid[4]};
+    return {grid[1], grid[2], grid[3], grid[4], grid[5], grid[6], grid[7], grid[8]};
 }
 
 std::vector<int64_t> counters() {
@@ -1428,13 +2018,20 @@ template <bool Compact>
 static void launch(const Args &a, int nt, const Workspace &workspace, cudaStream_t stream) {
     const int *grid = g.grid[Compact];
     switch (nt) {
-        case 4: h20_v2_mega_moe_kernel<4, Compact><<<grid[4], kThreads, dyn_smem(4), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
-        case 2: h20_v2_mega_moe_kernel<2, Compact><<<grid[2], kThreads, dyn_smem(2), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        case 8: h20_v2_mega_moe_kernel<8, Compact><<<grid[8], kThreads, dyn_smem_for(8, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        case 7: h20_v2_mega_moe_kernel<7, Compact><<<grid[7], kThreads, dyn_smem_for(7, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        case 6: h20_v2_mega_moe_kernel<6, Compact><<<grid[6], kThreads, dyn_smem_for(6, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        case 5: h20_v2_mega_moe_kernel<5, Compact><<<grid[5], kThreads, dyn_smem_for(5, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        case 4: h20_v2_mega_moe_kernel<4, Compact><<<grid[4], kThreads, dyn_smem_for(4, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        case 3: h20_v2_mega_moe_kernel<3, Compact><<<grid[3], kThreads, dyn_smem_for(3, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
+        case 2: h20_v2_mega_moe_kernel<2, Compact><<<grid[2], kThreads, dyn_smem_for(2, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter); break;
         default:
-            if (g.TCAP <= 65535)
-                h20_v2_mega_moe_kernel<1, Compact><<<grid[1], kThreads, dyn_smem(1), stream>>>(a, workspace.tm_x, workspace.tm_inter);
+            if (H20V2_GIN && a.Town <= 8 && g.TCAP <= 65535)
+                h20_v2_mega_moe_kernel<1, Compact, false, true><<<g.grid_small_gin[Compact], kThreads, dyn_smem_for(1, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter);
+            else if (g.TCAP <= 65535)
+                h20_v2_mega_moe_kernel<1, Compact><<<grid[1], kThreads, dyn_smem_for(1, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter);
             else
-                h20_v2_mega_moe_kernel<1, Compact, true><<<grid[1], kThreads, dyn_smem(1), stream>>>(a, workspace.tm_x, workspace.tm_inter);
+                h20_v2_mega_moe_kernel<1, Compact, true><<<grid[1], kThreads, dyn_smem_for(1, Compact), stream>>>(a, workspace.tm_x, workspace.tm_inter);
     }
 }
 
@@ -1496,33 +2093,28 @@ void run(torch::Tensor x, torch::Tensor x_sf, torch::Tensor topk_ids, torch::Ten
     TORCH_CHECK(a.T <= g.TCAP, "T exceeds TCAP");
     a.H = g.H, a.I = g.I, a.EL = g.EL, a.W = g.world, a.TOPK = g.TOPK, a.TCAP = g.TCAP, a.rank = g.rank;
     a.clamp = float(clamp);
-    const float per_expert = float(a.T) * a.TOPK / a.EL;
-    int nt = per_expert >= 32 ? 4 : per_expert >= 16 ? 2 : 1;
-    // Both formats benefit from wider tiles on the EP8 640-expert shape.
-    if (!H20V2_GIN && a.W == 8 && a.H == 4096 && a.I == 1536 && a.EL == 80 && a.TOPK == 8)
-        nt = a.Town >= 192 ? 4 : a.Town >= 96 ? 2 : 1;
-    // Tile crossovers measured with balanced routing. Town is the per-rank input.
-    if (a.W == 8) {
-        if (!H20V2_GIN) {
-            if (a.H == 4096 && a.I == 2048 && a.EL == 32 && a.TOPK == 8 && a.Town == 96) nt = 4;
+    const float per_expert = float(H20V2_GIN ? a.Town : a.T) * a.TOPK / a.EL;
+    int nt = per_expert > 56 ? 8 : per_expert > 48 ? 7 : per_expert > 40 ? 6 : per_expert > 32 ? 5
+           : per_expert > 24 ? 4 : per_expert > 16 ? 3 : per_expert > 8 ? 2 : 1;
+    // Preserve exact main small-T crossovers on EP8 (Town <= 64) for all shapes (including arbitrary off-grid T).
+    if (a.W == 8 && !H20V2_GIN && a.Town <= 64) {
+        if (a.H == 4096 && a.I == 1536 && a.EL == 80 && a.TOPK == 8) {
+            nt = 1;
+        } else {
+            nt = per_expert >= 32 ? 4 : per_expert >= 16 ? 2 : 1;
             if (a.H == 5120 && a.I == 2304 && a.EL == 48 && a.TOPK == 6 && a.Town == 64) nt = 2;
             if (a.H == 4096 && a.I == 2048 && a.EL == 32 && a.TOPK == 6 && a.Town == 40) nt = 2;
-        } else if (H20V2_QOQ && a.H == 4096 && a.I == 1536 && a.EL == 40 && a.TOPK == 8 && a.Town <= 40) {
-            // At T=40 each of 640 experts receives eight routes across both nodes.
-            nt = 1;
-        } else if (!H20V2_QOQ && a.H == 4096 && a.I == 2048 && a.EL == 16 && a.TOPK == 6 && a.Town == 16) {
-            nt = 2;
         }
     }
     if (tile_tokens > 0) nt = int(tile_tokens / kTile);
-    TORCH_CHECK((nt == 1 || nt == 2 || nt == 4) && (tile_tokens <= 0 || tile_tokens == nt * kTile),
-                "tile_tokens: 8, 16 or 32");
+    TORCH_CHECK((nt >= 1 && nt <= 8) && (tile_tokens <= 0 || tile_tokens == nt * kTile),
+                "tile_tokens: 8, 16, 24, 32, 40, 48, 56 or 64");
     const Workspace &workspace = nt > 1 && g.wide.xd ? g.wide : static_cast<const Workspace &>(g);
     a.inter = workspace.inter, a.inter_s = workspace.inter_s;
     a.xd = workspace.xd, a.xsd = workspace.xsd, a.tinfo = workspace.tinfo;
     a.xsumd = workspace.xsumd, a.inter_sum = workspace.inter_sum;
     auto stream = c10::cuda::getCurrentCUDAStream();
-    g.last_grid = g.grid[compact][nt];
+    g.last_grid = (H20V2_GIN && nt == 1 && a.Town <= 8 && g.TCAP <= 65535) ? g.grid_small_gin[compact] : g.grid[compact][nt];
     if (compact)
         launch<true>(a, nt, workspace, stream);
     else

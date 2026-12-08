@@ -21,18 +21,25 @@ def _ext(gin_type: int = 0, qoq: bool = False):
     # Production configuration is fixed to the validated H20 defaults.
     key = (gin_type, qoq)
     if key not in _EXT:
+        import hashlib
         from torch.utils.cpp_extension import load
-        name = 'h20_mega_moe_fixed' + (f'_gin{gin_type}' if gin_type else '') + ('_qoq' if qoq else '')
-        build_dir = os.path.join(os.path.expanduser('~'), '.deep_gemm', 'h20_v2', name)
-        os.makedirs(build_dir, exist_ok=True)
-        include = [os.path.join(_ROOT, 'include')]
         flags = ['-gencode=arch=compute_90a,code=sm_90a', '-O3', '-std=c++17', '--use_fast_math',
                  f'-DH20V2_QOQ={int(qoq)}']
         if gin_type:
             import nvidia.nccl
-            include.append(os.path.join(list(nvidia.nccl.__path__)[0], 'include'))
+            include = [os.path.join(_ROOT, 'include'), os.path.join(list(nvidia.nccl.__path__)[0], 'include')]
             flags += ['-DH20V2_GIN=1', '-D_CCCL_ATOMIC_UNSAFE_AUTOMATIC_STORAGE', '-DNCCL_GIN_GPI_ENABLE=0',
                       f'-DNCCL_GIN_PROXY_ENABLE={int(gin_type == 2)}', f'-DNCCL_GIN_GDAKI_ENABLE={int(gin_type == 3)}']
+        else:
+            include = [os.path.join(_ROOT, 'include')]
+        h = hashlib.sha256()
+        with open(_SRC, 'rb') as f:
+            h.update(f.read())
+        h.update(' '.join(flags).encode())
+        tag = h.hexdigest()[:12]
+        name = f'h20_mega_moe_{tag}'
+        build_dir = os.path.join(os.path.expanduser('~'), '.deep_gemm', 'h20_v2', name)
+        os.makedirs(build_dir, exist_ok=True)
         _EXT[key] = load(name=name, sources=[_SRC], build_directory=build_dir, extra_include_paths=include,
                          extra_cuda_cflags=flags)
     return _EXT[key]
@@ -44,93 +51,151 @@ _MEASURED = {
         **dict.fromkeys((2,), (8, False)),
         **dict.fromkeys((1, 4, 8, 16, 32, 40, 64), (8, True)),
         **dict.fromkeys((96, 112, 128, 160), (16, True)),
-        **dict.fromkeys((192, 224, 256, 288), (32, True)),
+        **dict.fromkeys((192, 224), (24, True)),
+        **dict.fromkeys((256, 288), (32, True)),
     },
     (4096, 1536, 640, 8, 8, 'qoq'): {
         **dict.fromkeys((1, 4), (8, False)),
         **dict.fromkeys((2, 8, 16, 32, 40, 64), (8, True)),
         **dict.fromkeys((96, 112, 128, 160), (16, True)),
-        **dict.fromkeys((192, 224, 256, 288), (32, True)),
+        **dict.fromkeys((192, 224), (24, True)),
+        **dict.fromkeys((256, 288), (32, True)),
     },
     (4096, 1536, 640, 8, 16, 'mxfp4'): {
-        **dict.fromkeys((1, 2, 4, 8, 16, 32), (8, False)),
-        **dict.fromkeys((40, 64), (16, False)),
-        **dict.fromkeys((192, 224), (16, True)),
-        **dict.fromkeys((112,), (32, False)),
-        **dict.fromkeys((96, 128, 160, 256, 288), (32, True)),
+        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40), (8, True)),
+        **dict.fromkeys((64,), (16, True)),
+        **dict.fromkeys((96, 112), (24, True)),
+        **dict.fromkeys((128, 160), (32, True)),
+        **dict.fromkeys((192,), (40, True)),
+        **dict.fromkeys((224,), (48, True)),
+        **dict.fromkeys((256,), (56, True)),
+        **dict.fromkeys((288,), (64, True)),
     },
     (4096, 1536, 640, 8, 16, 'qoq'): {
-        **dict.fromkeys((1, 4), (8, False)),
-        **dict.fromkeys((2, 8, 16, 32, 40), (8, True)),
-        **dict.fromkeys((64, 192, 224), (16, True)),
-        **dict.fromkeys((96, 112, 128, 160, 256, 288), (32, True)),
+        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40), (8, True)),
+        **dict.fromkeys((64,), (16, True)),
+        **dict.fromkeys((96, 112), (24, False)),
+        **dict.fromkeys((128, 160), (32, True)),
+        **dict.fromkeys((192,), (40, True)),
+        **dict.fromkeys((224,), (48, True)),
+        **dict.fromkeys((256,), (56, True)),
+        **dict.fromkeys((288,), (64, True)),
     },
     (4096, 2048, 256, 6, 8, 'mxfp4'): {
-        **dict.fromkeys((1, 2, 4, 8, 16, 32, 64), (8, False)),
-        **dict.fromkeys((40, 96, 112, 128), (16, False)),
-        **dict.fromkeys((192, 224, 256), (32, False)),
+        **dict.fromkeys((1, 2, 4, 8, 16, 32), (8, False)),
+        **dict.fromkeys((40,), (16, False)),
+        **dict.fromkeys((64,), (16, True)),
+        **dict.fromkeys((96,), (24, True)),
+        **dict.fromkeys((112, 128), (32, True)),
+        **dict.fromkeys((160,), (40, True)),
+        **dict.fromkeys((192,), (48, True)),
+        **dict.fromkeys((224,), (56, True)),
+        **dict.fromkeys((256,), (64, True)),
     },
     (4096, 2048, 256, 6, 8, 'qoq'): {
-        **dict.fromkeys((64,), (8, False)),
+        **dict.fromkeys((64,), (16, True)),
         **dict.fromkeys((1, 2, 4, 8, 16, 32), (8, True)),
         **dict.fromkeys((40,), (16, False)),
-        **dict.fromkeys((96, 112, 128), (16, True)),
-        **dict.fromkeys((192, 224, 256), (32, True)),
+        **dict.fromkeys((96,), (24, True)),
+        **dict.fromkeys((112, 128), (32, True)),
+        **dict.fromkeys((160,), (40, True)),
+        **dict.fromkeys((192,), (48, True)),
+        **dict.fromkeys((224,), (56, True)),
+        **dict.fromkeys((256,), (32, True)),
     },
     (4096, 2048, 256, 6, 16, 'mxfp4'): {
         **dict.fromkeys((1, 2, 4, 8), (8, False)),
-        **dict.fromkeys((16, 32, 40), (16, False)),
-        **dict.fromkeys((64, 96, 112, 128, 192, 224, 256), (32, False)),
+        **dict.fromkeys((16, 32, 40), (16, True)),
+        **dict.fromkeys((64,), (24, True)),
+        **dict.fromkeys((96,), (40, True)),
+        **dict.fromkeys((112, 128, 192), (48, True)),
+        **dict.fromkeys((224, 256), (56, True)),
     },
     (4096, 2048, 256, 6, 16, 'qoq'): {
-        **dict.fromkeys((16,), (8, False)),
-        **dict.fromkeys((1, 2, 4, 8), (8, True)),
+        **dict.fromkeys((1,), (8, False)),
+        **dict.fromkeys((2, 4, 8, 16), (8, True)),
         **dict.fromkeys((32, 40), (16, True)),
-        **dict.fromkeys((64, 96, 112, 128, 192, 224, 256), (32, True)),
+        **dict.fromkeys((64,), (24, True)),
+        **dict.fromkeys((96,), (40, True)),
+        **dict.fromkeys((112, 128, 192), (48, True)),
+        **dict.fromkeys((224, 256), (56, True)),
     },
     (5120, 2304, 384, 6, 8, 'mxfp4'): {
-        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40, 96, 112), (8, False)),
-        **dict.fromkeys((64, 128, 192, 224), (16, False)),
-        **dict.fromkeys((256,), (32, False)),
+        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40), (8, False)),
+        **dict.fromkeys((64,), (16, False)),
+        **dict.fromkeys((96,), (16, True)),
+        **dict.fromkeys((112, 128), (24, True)),
+        **dict.fromkeys((160, 192), (32, True)),
+        **dict.fromkeys((224,), (40, True)),
+        **dict.fromkeys((256,), (48, True)),
     },
     (5120, 2304, 384, 6, 8, 'qoq'): {
-        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40, 96, 112), (8, True)),
-        **dict.fromkeys((64, 128, 192, 224), (16, True)),
-        **dict.fromkeys((256,), (32, True)),
+        **dict.fromkeys((1, 2, 4, 8, 16, 32, 40), (8, True)),
+        **dict.fromkeys((64, 96), (16, True)),
+        **dict.fromkeys((112, 128), (24, True)),
+        **dict.fromkeys((160, 192), (32, True)),
+        **dict.fromkeys((224,), (40, True)),
+        **dict.fromkeys((256,), (48, True)),
     },
     (5120, 2304, 384, 6, 16, 'mxfp4'): {
-        **dict.fromkeys((1, 2, 4, 8, 16), (8, False)),
-        **dict.fromkeys((32, 40), (16, False)),
-        **dict.fromkeys((64, 96, 112, 128, 192, 224, 256), (32, False)),
+        **dict.fromkeys((1, 2, 4, 8), (8, False)),
+        **dict.fromkeys((16,), (8, True)),
+        **dict.fromkeys((40,), (16, True)),
+        **dict.fromkeys((32, 64, 96), (24, True)),
+        **dict.fromkeys((112, 128), (32, True)),
+        **dict.fromkeys((192,), (48, True)),
+        **dict.fromkeys((224,), (56, True)),
+        **dict.fromkeys((256,), (64, True)),
     },
     (5120, 2304, 384, 6, 16, 'qoq'): {
         **dict.fromkeys((1,), (8, False)),
         **dict.fromkeys((2, 4, 8, 16), (8, True)),
         **dict.fromkeys((32, 40), (16, True)),
-        **dict.fromkeys((64, 96, 112, 128, 192, 224, 256), (32, True)),
+        **dict.fromkeys((64, 96), (24, True)),
+        **dict.fromkeys((112, 128), (32, True)),
+        **dict.fromkeys((192,), (48, True)),
+        **dict.fromkeys((224,), (56, True)),
+        **dict.fromkeys((256,), (64, True)),
     },
     (4096, 2048, 256, 8, 8, 'mxfp4'): {
         **dict.fromkeys((1, 2, 4, 8, 16, 32, 40), (8, False)),
-        **dict.fromkeys((64, 112), (16, False)),
-        **dict.fromkeys((96, 128, 192, 224, 256), (32, False)),
+        **dict.fromkeys((64,), (16, False)),
+        **dict.fromkeys((96,), (24, True)),
+        **dict.fromkeys((112, 128), (32, True)),
+        **dict.fromkeys((160,), (40, True)),
+        **dict.fromkeys((192,), (48, True)),
+        **dict.fromkeys((224,), (56, True)),
+        **dict.fromkeys((256,), (64, True)),
     },
     (4096, 2048, 256, 8, 8, 'qoq'): {
         **dict.fromkeys((40,), (8, False)),
         **dict.fromkeys((1, 2, 4, 8, 16, 32), (8, True)),
         **dict.fromkeys((64,), (16, False)),
-        **dict.fromkeys((112,), (16, True)),
-        **dict.fromkeys((96, 128, 192, 224, 256), (32, True)),
+        **dict.fromkeys((96,), (24, True)),
+        **dict.fromkeys((112, 128), (32, True)),
+        **dict.fromkeys((160,), (40, True)),
+        **dict.fromkeys((192,), (48, True)),
+        **dict.fromkeys((224,), (56, True)),
+        **dict.fromkeys((256,), (32, True)),
     },
     (4096, 2048, 256, 8, 16, 'mxfp4'): {
         **dict.fromkeys((1, 2, 4, 8), (8, False)),
-        **dict.fromkeys((16,), (16, False)),
-        **dict.fromkeys((32, 40, 64, 96, 112, 128, 192, 224, 256), (32, False)),
+        **dict.fromkeys((16, 32), (16, True)),
+        **dict.fromkeys((40,), (24, True)),
+        **dict.fromkeys((64,), (32, True)),
+        **dict.fromkeys((96, 192), (48, True)),
+        **dict.fromkeys((112, 224), (56, True)),
+        **dict.fromkeys((128, 256), (64, True)),
     },
     (4096, 2048, 256, 8, 16, 'qoq'): {
         **dict.fromkeys((1,), (8, False)),
         **dict.fromkeys((2, 4, 8), (8, True)),
-        **dict.fromkeys((16,), (16, False)),
-        **dict.fromkeys((32, 40, 64, 96, 112, 128, 192, 224, 256), (32, True)),
+        **dict.fromkeys((16, 32), (16, True)),
+        **dict.fromkeys((40,), (24, True)),
+        **dict.fromkeys((64,), (32, True)),
+        **dict.fromkeys((96, 192), (48, True)),
+        **dict.fromkeys((112, 224), (56, True)),
+        **dict.fromkeys((128, 256), (64, True)),
     },
 }
 
@@ -149,8 +214,10 @@ class H20V2Buffer:
         self.quant = quant
         nodes = 2 if gin_type else 1
         shape = (hidden, intermediate, num_experts * nodes, topk, world * nodes, quant)
+        self.nodes = nodes
+        self.shape = shape
         self.measured = _MEASURED.get(shape, {})
-        self.default_compact = shape == (4096, 1536, 640, 8, 8, 'mxfp4')
+        self.default_compact = True
         self.ext = _ext(gin_type, quant == 'qoq')
         self.gin_args = []
         key = (world, num_experts, num_max_tokens_per_rank, topk, hidden, intermediate, quant, gin_type)
@@ -165,7 +232,20 @@ class H20V2Buffer:
         self.group = group
 
     def weight_config(self, tokens, tile_tokens):
-        tile, compact = self.measured.get(tokens, (0, self.default_compact))
+        if tokens in self.measured:
+            tile, compact = self.measured[tokens]
+        else:
+            tile = 0
+            compact = self.default_compact
+            # Non-compact 80B/128 layout on regimes where planar 68B/128 has extra index-load overhead
+            if self.shape == (4096, 1536, 640, 8, 8, 'qoq') and tokens <= 4:
+                compact = False
+            elif self.shape == (4096, 1536, 640, 8, 16, 'qoq') and 80 < tokens <= 120:
+                compact = False
+            elif self.nodes == 2 and self.shape[2] != 640 and tokens <= 8 and self.quant == 'mxfp4':
+                compact = False
+            elif self.nodes == 1 and self.shape[2] != 640 and tokens <= 40 and self.quant == 'mxfp4':
+                compact = False
         return int(tile_tokens or tile), compact
 
 
